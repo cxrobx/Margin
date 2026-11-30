@@ -136,6 +136,34 @@ mod mac {
         }
     }
 
+    /// Rounded corners for the frameless panel, as Electron's `roundedCorners`
+    /// gave it: a titled window with its title bar, title and buttons hidden.
+    /// Only a titled window gets the system's rounded shape, which clips the
+    /// vibrancy material and the desktop blur and shapes the shadow. A
+    /// borderless window keeps square corners behind the page's own radius.
+    pub fn round_corners(ns_window: *mut c_void) {
+        if ns_window.is_null() {
+            return;
+        }
+        unsafe {
+            let window = ns_window as *mut AnyObject;
+            let mask: usize = msg_send![window, styleMask];
+            // titled | fullSizeContentView
+            let _: () = msg_send![window, setStyleMask: mask | (1 << 0) | (1 << 15)];
+            let _: () = msg_send![window, setTitlebarAppearsTransparent: Bool::YES];
+            let _: () = msg_send![window, setTitleVisibility: 1isize];
+            let _: () = msg_send![window, setMovable: Bool::NO];
+            // close, miniaturize, zoom
+            for kind in 0usize..3 {
+                let button: *mut AnyObject = msg_send![window, standardWindowButton: kind];
+                if !button.is_null() {
+                    let _: () = msg_send![button, setHidden: Bool::YES];
+                }
+            }
+            let _: () = msg_send![window, invalidateShadow];
+        }
+    }
+
     pub fn set_shadow(ns_window: *mut c_void, shadow: bool) {
         if ns_window.is_null() {
             return;
@@ -270,6 +298,7 @@ mod other {
         -1
     }
     pub fn float_everywhere(_: *mut c_void) {}
+    pub fn round_corners(_: *mut c_void) {}
     pub fn set_shadow(_: *mut c_void, _: bool) {}
     pub fn collection_behaviour(_: *mut c_void) -> usize {
         0

@@ -1673,6 +1673,7 @@ pub fn run() {
                 .build()?;
             if let Ok(ptr) = win.ns_window() {
                 native::float_everywhere(ptr);
+                native::round_corners(ptr);
             }
             {
                 let m = margin(&handle);
