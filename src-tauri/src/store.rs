@@ -382,23 +382,63 @@ pub struct Listed {
 
 struct Lock {
     dir: PathBuf,
+    /// The lock directory this holder created. Another process's lock at the
+    /// same path has another inode, and is never refreshed or removed here.
+    ino: u64,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Rename `from` to `to` only if nothing is at `to` (no silent replace).
+#[cfg(target_os = "macos")]
+fn restore_exclusive(from: &Path, to: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(f), Ok(t)) = (std::ffi::CString::new(from.as_os_str().as_bytes()), std::ffi::CString::new(to.as_os_str().as_bytes())) else { return false };
+    unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) == 0 }
+}
+#[cfg(not(target_os = "macos"))]
+fn restore_exclusive(from: &Path, to: &Path) -> bool {
+    !to.exists() && fs::rename(from, to).is_ok()
+}
+
+fn dir_ino(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(dir).ok().map(|m| m.ino())
 }
 
 impl Lock {
     const STALE: Duration = Duration::from_secs(15);
 
+    /// Take a stale lock out of the way atomically: rename it aside, so of
+    /// two waiters that both judged it stale only one moves it, and the other
+    /// finds nothing (or the winner's fresh lock, which it puts back).
+    fn evict(dir: &Path, judged: u64) {
+        let aside = PathBuf::from(format!("{}.stale-{}", dir.display(), new_id()));
+        if fs::rename(dir, &aside).is_err() {
+            return;
+        }
+        if dir_ino(&aside) == Some(judged) {
+            let _ = fs::remove_dir(&aside);
+        } else if !restore_exclusive(&aside, dir) {
+            // We moved a lock taken after our check, and the path was claimed again
+            // before we could put it back. Nothing to restore it to.
+            let _ = fs::remove_dir(&aside);
+        }
+    }
+
     fn acquire(file: &Path) -> R<Lock> {
         let dir = PathBuf::from(format!("{}.lock", file.display()));
         let mut attempt = 0u32;
-        loop {
+        let ino = loop {
             match fs::create_dir(&dir) {
-                Ok(()) => break,
+                Ok(()) => break dir_ino(&dir).ok_or("The notebook lock vanished.")?,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&dir).and_then(|m| m.modified()).map(|t| SystemTime::now().duration_since(t).unwrap_or_default() > Self::STALE).unwrap_or(false);
-                    if stale {
-                        let _ = fs::remove_dir(&dir);
-                        continue;
+                    use std::os::unix::fs::MetadataExt;
+                    let seen = fs::metadata(&dir).ok().and_then(|m| Some((m.ino(), m.modified().ok()?)));
+                    if let Some((judged, modified)) = seen {
+                        if SystemTime::now().duration_since(modified).unwrap_or_default() > Self::STALE {
+                            Self::evict(&dir, judged);
+                            continue;
+                        }
                     }
                     attempt += 1;
                     if attempt > 40 {
@@ -410,7 +450,7 @@ impl Lock {
                 }
                 Err(e) => return Err(e.into()),
             }
-        }
+        };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (flag, path) = (stop.clone(), dir.clone());
         // Keep the lock fresh while it is held, as proper-lockfile does, so a long
@@ -422,17 +462,23 @@ impl Lock {
                 waited += Duration::from_millis(100);
                 if waited >= Duration::from_secs(3) {
                     waited = Duration::ZERO;
-                    let _ = filetime::set_file_mtime(&path, filetime::FileTime::now());
+                    if dir_ino(&path) == Some(ino) {
+                        let _ = filetime::set_file_mtime(&path, filetime::FileTime::now());
+                    }
                 }
             }
         });
-        Ok(Lock { dir, stop })
+        Ok(Lock { dir, ino, stop })
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = fs::remove_dir(&self.dir);
+        // Only our own lock: if we stalled past STALE and someone evicted us,
+        // the directory there now is theirs.
+        if dir_ino(&self.dir) == Some(self.ino) {
+            let _ = fs::remove_dir(&self.dir);
+        }
     }
 }
 
@@ -1226,6 +1272,32 @@ mod tests {
         let entries: std::collections::HashSet<&str> = saved.body.split("\n\n").collect();
         assert_eq!(entries.len(), 32);
         assert_eq!(saved.revision, 33);
+    }
+
+    #[test]
+    fn stale_locks_are_evicted_and_a_lock_is_only_released_by_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.json");
+        let lock = PathBuf::from(format!("{}.lock", file.display()));
+        // A crashed holder's lock, 20 s old, is taken over.
+        fs::create_dir(&lock).unwrap();
+        filetime::set_file_mtime(&lock, filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() - 20, 0)).unwrap();
+        let mine = Lock::acquire(&file).unwrap();
+        assert!(lock.exists());
+        // Someone evicts us (we stalled) and takes the lock; our release leaves theirs alone.
+        fs::remove_dir(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        drop(mine);
+        assert!(lock.exists(), "another holder's lock survives our drop");
+        fs::remove_dir(&lock).unwrap();
+        // A fresh lock is never evicted: the waiter gives up instead.
+        let held = Lock::acquire(&file).unwrap();
+        let ino = dir_ino(&lock);
+        Lock::evict(&lock, 0);
+        assert_eq!(dir_ino(&lock), ino, "a live lock moved aside by mistake is put back");
+        drop(held);
+        assert!(!lock.exists());
+        assert!(fs::read_dir(dir.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".stale-")));
     }
 
     #[test]

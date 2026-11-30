@@ -22,6 +22,11 @@ const binary = path.join(app, 'Contents/MacOS/Margin Notes');
 const mcp = path.join(app, 'Contents/MacOS/margin-mcp');
 if (!existsSync(binary)) { console.error(`No app at ${app}. Run npm run package first.`); process.exit(2); }
 
+// Tauri's single-instance plugin hands a second launch to a running Margin
+// (same bundle id) and exits, so the smoke app would never start.
+const running = (await import('node:child_process')).spawnSync('/usr/bin/pgrep', ['-x', 'Margin Notes']).stdout.toString().trim();
+if (running) { console.error(`Margin Notes is running (pid ${running.split('\n').join(', ')}). Quit it first: the smoke app would hand off to it and exit.`); process.exit(2); }
+
 const dir = await fs.mkdtemp(path.join(process.env.MARGIN_SMOKE_DIR || tmpdir(), 'margin-smoke-'));
 const port = 30000 + Math.floor(Math.random() * 20000);
 const linkLog = path.join(dir, 'links.log');
@@ -74,6 +79,13 @@ try {
   await waitRun(`document.getElementById('root').dataset.panelMotion === 'open'`);
   assert.equal(await run(`return getComputedStyle(document.getElementById('root')).transform`), 'matrix(1, 0, 0, 1, 0, 0)');
   step('the edge tab slides the panel open');
+
+  // Showing the open panel again refocuses it; that path once took the motion
+  // lock across set_focus, whose Focused event takes it again (a hang).
+  await command('show'); await command('show');
+  await waitFor(async () => (await status()).phase === 'open', 'the refocused panel to answer');
+  assert.equal(await run(`return 1 + 1`), 2);
+  step('showing an open panel refocuses it without hanging');
 
   // New note: type a title and body, then hiding flushes the autosave.
   await command('new-note');

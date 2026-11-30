@@ -161,6 +161,13 @@ mod tests {
     }
 
     #[test]
+    fn https_vault_addresses_reach_the_network_layer() {
+        // Without TLS in ureq an https URL failed as UnknownScheme before any connection.
+        let err = ureq::get("https://127.0.0.1:1/api/vault-look").timeout(Duration::from_millis(500)).call().unwrap_err();
+        assert_ne!(err.kind(), ureq::ErrorKind::UnknownScheme);
+    }
+
+    #[test]
     fn decorations_follow_the_mode() {
         let md = json!({ "ok": true, "available": true, "css": "body{color-scheme:dark}.x > main h1{color:rgb(1, 2, 3)}.x > main a{color:rgb(4 5 6)}" });
         let side = json!({ "ok": true, "available": true, "css": "body{color-scheme:dark}", "folders": [{ "name": "Work", "color": "rgb(7, 8, 9)" }, { "name": "", "color": "rgb(1,1,1)" }] });

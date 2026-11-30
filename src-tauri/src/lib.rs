@@ -107,6 +107,8 @@ pub struct Margin {
     flush_id: AtomicU64,
     backups: Mutex<HashMap<String, (features::BackupPlan, u64)>>,
     vault_busy: Mutex<()>,
+    publish_turn: Mutex<()>,
+    edge_turn: Mutex<()>,
 }
 
 fn margin(app: &AppHandle) -> tauri::State<'_, Margin> {
@@ -167,15 +169,22 @@ fn monitors(app: &AppHandle) -> Vec<MonitorBox> {
 /// The display under the cursor, in logical coordinates.
 fn cursor_monitor(app: &AppHandle) -> Option<(MonitorBox, (f64, f64))> {
     let c = app.cursor_position().ok()?;
-    let list = monitors(app);
-    for m in &list {
-        let (x, y) = (c.x / m.scale, c.y / m.scale);
-        let (fx, fy, fw, fh) = m.frame;
-        if x >= fx && x < fx + fw && y >= fy && y < fy + fh {
-            return Some((m.clone(), (x, y)));
-        }
-    }
-    list.first().cloned().map(|m| (m, (c.x / list[0].scale, c.y / list[0].scale)))
+    // tao turns NSEvent.mouseLocation (points) into pixels with the PRIMARY
+    // display's scale, whichever display the cursor is on; monitor frames are
+    // already in points. Undo that one factor, or a mixed-DPI setup misses.
+    let primary = app.primary_monitor().ok().flatten().map(|m| m.scale_factor()).unwrap_or(1.0);
+    pick_monitor(&monitors(app), (c.x / primary, c.y / primary))
+}
+
+/// The display containing a point (logical coordinates), else the first one.
+fn pick_monitor(list: &[MonitorBox], (x, y): (f64, f64)) -> Option<(MonitorBox, (f64, f64))> {
+    list.iter()
+        .find(|m| {
+            let (fx, fy, fw, fh) = m.frame;
+            x >= fx && x < fx + fw && y >= fy && y < fy + fh
+        })
+        .or(list.first())
+        .map(|m| (m.clone(), (x, y)))
 }
 
 fn position(app: &AppHandle, display: Option<(i32, i32)>) {
@@ -239,22 +248,38 @@ fn request_motion(app: &AppHandle, visible: bool) {
     // Window getters wait for the main thread, which takes these locks too:
     // read the window first, and never hold a lock across a window call.
     let win_visible = win.is_visible().unwrap_or(false);
-    let id = {
+    enum Next {
+        Refocus,
+        Nothing,
+        Move(u64),
+    }
+    let next = {
         let mut motion = m.motion.lock().unwrap();
         if visible == motion.visible && motion.phase != Phase::Closed {
             if visible && win_visible {
-                activate(app);
-                let _ = win.set_focus();
+                Next::Refocus
+            } else {
+                Next::Nothing
             }
+        } else if !visible && motion.phase == Phase::Closed {
+            Next::Nothing
+        } else {
+            motion.visible = visible;
+            motion.phase = Phase::Preparing;
+            motion.id += 1;
+            Next::Move(motion.id)
+        }
+    };
+    // The lock is released first: set_focus fires WindowEvent::Focused(true)
+    // synchronously, and its handler takes the motion lock.
+    let id = match next {
+        Next::Refocus => {
+            activate(app);
+            let _ = win.set_focus();
             return;
         }
-        if !visible && motion.phase == Phase::Closed {
-            return;
-        }
-        motion.visible = visible;
-        motion.phase = Phase::Preparing;
-        motion.id += 1;
-        motion.id
+        Next::Nothing => return,
+        Next::Move(id) => id,
     };
     set_shadow(app, false);
     {
@@ -428,6 +453,9 @@ fn sync_edge_bars(app: &AppHandle) {
 
 fn sync_edge_bars_now(app: &AppHandle) {
     let m = margin(app);
+    // One sync at a time: two could each build the same window, or show a tab
+    // after the panel opened. Only spawned threads take this lock.
+    let _turn = m.edge_turn.lock().unwrap();
     let (quitting, show_tab, edge, ready) = {
         let inner = m.inner.lock().unwrap();
         (inner.quitting, inner.settings.show_edge_tab, inner.settings.edge.clone(), inner.panel_ready)
@@ -484,7 +512,8 @@ fn sync_edge_bars_now(app: &AppHandle) {
         };
         let _ = win.set_position(LogicalPosition::new(x, y));
         let _ = app.emit_to(win.label(), "edge:side", &edge);
-        if show_tab && ready && !panel_visible {
+        let closed_now = m.motion.lock().unwrap().phase == Phase::Closed;
+        if show_tab && ready && !panel_visible && closed_now {
             let _ = win.show();
         } else {
             let _ = win.hide();
@@ -499,6 +528,10 @@ fn sync_edge_bars_now(app: &AppHandle) {
 /// did. A stat comes first, so an idle notebook costs no reads.
 fn publish(app: &AppHandle, force: bool) {
     let m = margin(app);
+    // One publish at a time, so a slow poll that read an older notebook can't
+    // land after a newer one and roll the settings or the renderer back.
+    // Never called on the main thread, which its window calls wait for.
+    let _turn = m.publish_turn.lock().unwrap();
     let stamp = std::fs::metadata(&m.store.file).ok().and_then(|md| Some((md.modified().ok()?, md.len())));
     if !force && stamp.is_some() && m.inner.lock().unwrap().stamp == stamp {
         return;
@@ -1343,7 +1376,10 @@ fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "toggle" => toggle(app),
         "new-note" => new_note(app),
-        "capture" => capture_clipboard(app),
+        "capture" => {
+            let h = app.clone();
+            std::thread::spawn(move || capture_clipboard(&h));
+        }
         "check-updates" => {
             tauri::async_runtime::spawn(updater::check(app.clone(), true));
         }
@@ -1501,6 +1537,19 @@ fn hot_edge(app: &AppHandle) {
     }
 }
 
+/// The app config, plus `dangerousInsecureTransportProtocol` only when a valid
+/// loopback `MARGIN_UPDATE_FEED` is set: the updater refuses http endpoints in
+/// release builds otherwise, so the local feed test could never run.
+fn context() -> tauri::Context<tauri::Wry> {
+    let mut context = tauri::generate_context!();
+    if updater::enabled() && matches!(updater::feed_override(), Some(Ok(_))) {
+        if let Some(Value::Object(updater)) = context.config_mut().plugins.0.get_mut("updater") {
+            updater.insert("dangerousInsecureTransportProtocol".into(), Value::Bool(true));
+        }
+    }
+    context
+}
+
 pub fn run() {
     // A development build keeps its own notebook beside the source, as before.
     if cfg!(debug_assertions) && std::env::var_os("MARGIN_DATA_DIR").is_none() {
@@ -1544,6 +1593,8 @@ pub fn run() {
         flush_id: AtomicU64::new(0),
         backups: Mutex::new(HashMap::new()),
         vault_busy: Mutex::new(()),
+        publish_turn: Mutex::new(()),
+        edge_turn: Mutex::new(()),
     };
 
     let (first_revision, automatic) = (state.revision, state.settings.auto_update_check);
@@ -1639,7 +1690,8 @@ pub fn run() {
                 .tooltip("Margin Notes")
                 .menu(&tray_menu(&handle)?)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
+                // No .on_menu_event here: it joins the same global listener list as
+                // Builder::on_menu_event, and every tray item would run twice.
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                         toggle(tray.app_handle());
@@ -1671,7 +1723,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building Margin Notes");
 
     app.run(|app, event| match event {
@@ -1694,6 +1746,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cursor_finds_its_display_in_points() {
+        // A 2x Retina primary at the origin and a 1x display to its right.
+        let retina = MonitorBox { frame: (0.0, 0.0, 1512.0, 982.0), work: (0.0, 25.0, 1512.0, 957.0), scale: 2.0 };
+        let external = MonitorBox { frame: (1512.0, 0.0, 1920.0, 1080.0), work: (1512.0, 25.0, 1920.0, 1055.0), scale: 1.0 };
+        let list = vec![retina, external];
+        // tao reports a cursor at point (2000, 500) as pixels scaled by the primary's 2x.
+        let (cursor_x, cursor_y) = (4000.0, 1000.0);
+        let (m, (x, _)) = pick_monitor(&list, (cursor_x / 2.0, cursor_y / 2.0)).unwrap();
+        assert_eq!(m.scale, 1.0, "the external display, not the fallback");
+        assert_eq!(x, 2000.0);
+    }
 
     #[test]
     fn glass_radius_follows_the_slider() {

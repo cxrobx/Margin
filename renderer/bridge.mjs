@@ -4,9 +4,10 @@
 // names, and resolves to { ok, value } or { ok: false, error, conflict }.
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { ipcArgs } from './ipc-args.mjs';
 
 const current = (() => { try { return getCurrentWebviewWindow(); } catch { return null; } })();
-const call = (channel, ...args) => invoke('call', { channel, args: args.map(value => value === undefined ? null : value) });
+const call = (channel, ...args) => invoke('call', { channel, args: ipcArgs(args) });
 
 // Events Rust sends to this window. Listeners register at once; the returned
 // function removes them, like ipcRenderer.removeListener did.

@@ -20,6 +20,9 @@ test('the bundle keeps the Electron identity, so settings, links and updates car
   assert.equal(conf.mainBinaryName, 'Margin Notes');
   assert.deepEqual(conf.plugins['deep-link'].desktop.schemes, ['margin']);
   assert.deepEqual(conf.bundle.externalBin, ['binaries/margin-mcp'], 'the MCP server and Alfred capture ship inside the app');
+  // Installed 0.1.x Alfred workflows check for this file before calling the app.
+  assert.equal(conf.bundle.resources['legacy/capture.mjs'], 'app/scripts/capture.mjs');
+  assert.ok(existsSync(path.join(root, 'src-tauri/legacy/capture.mjs')));
   assert.match(read('src-tauri/Info.plist'), /<key>LSUIElement<\/key>\s*<true\/>/, 'a menu-bar utility stays out of the Dock');
 });
 
