@@ -1,6 +1,6 @@
 {
   "name": "margin-notes",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "private": true,
   "description": "A quiet screen-edge notebook with a local MCP server.",
   "type": "module",
