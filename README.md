@@ -8,7 +8,7 @@ A local macOS screen-edge notebook with Markdown, Alfred quick capture, and a bu
 
 ## Download
 
-Download the latest [Margin Notes release for Apple Silicon](https://github.com/cxrobx/Margin/releases/latest). Margin requires macOS 13 or newer. Open the disk image and drag **Margin Notes** to Applications, or unzip the app and move it there. No Node.js installation is needed to run the packaged app. The release also includes the optional Alfred 5 quick-capture workflow. The app and disk image are Developer ID signed and notarized by Apple, so they open without a warning. You can also [build from source](#develop-and-verify).
+Download the latest [Margin Notes release for Apple Silicon](https://github.com/cxrobx/Margin/releases/latest). Margin requires macOS 13 or newer. Open the disk image and drag **Margin Notes** to Applications, or unzip the app and move it there. The app is a 30 MB native Tauri build; nothing else needs installing. The release also includes the optional Alfred 5 quick-capture workflow. The app and disk image are Developer ID signed and notarized by Apple, so they open without a warning. You can also [build from source](#develop-and-verify).
 
 Margin Notes is free. If it earns a place on your screen, you can [pay what you want](https://buy.stripe.com/cNieVd5BwbbK42x3M29sk01) to support its development.
 
@@ -16,10 +16,10 @@ From 0.1.1, Margin Notes updates itself. It checks for a new release shortly aft
 
 ## Use the app
 
-Open **Margin Notes** from Applications. If you build it locally, the packaged app is in `release/mac-arm64/Margin Notes.app`:
+Open **Margin Notes** from Applications. If you build it locally, the packaged app is in `src-tauri/target/release/bundle/macos/Margin Notes.app`:
 
 ```sh
-open "release/mac-arm64/Margin Notes.app"
+open "src-tauri/target/release/bundle/macos/Margin Notes.app"
 ```
 
 Margin runs as a macOS menu-bar utility. Launching it leaves a small tab at the screen edge; it does not open a document window or appear in the Dock or ⌘ Tab app switcher. Click the tab, click the menu bar icon, or press **⌘ ⇧ Space** to reveal the native floating panel. The panel has no titlebar, traffic lights, resize handles, or draggable app toolbar. It stays available across Spaces and full-screen apps.
@@ -70,7 +70,7 @@ Open **Preferences → Themes**. **Default** preserves Margin’s original cream
 
 **Glass** matches CXTasks’ built-in palette in Light, Dark, and System modes: independently translucent chrome and content, soft frosted cards, blue controls, and coloured folder icons and section headings. Note colours fill the entire card with a readable background colour, including on hover; the colour picker previews the same fill. The Glass transparency slider saves its position; zero is fully opaque. Margin follows macOS **Reduce Transparency** without changing your saved preference. Default remains available.
 
-On macOS the optional Node-API bridge uses the same dynamically resolved desktop blur as CXTasks, with native vibrancy as a fallback if the blur is unavailable. Desktop blur stays active throughout the slide and follows the moving panel, so the glass background does not change on arrival. The vibrancy fallback and native shadow return when the panel arrives. Building the bridge requires Xcode Command Line Tools and Node headers (`MARGIN_NODE_HEADERS` can specify their directory); packaged apps include the bridge.
+On macOS Margin uses the same dynamically resolved desktop blur as CXTasks, with native vibrancy as a fallback if the blur is unavailable. Desktop blur stays active throughout the slide and follows the moving panel, so the glass background does not change on arrival. The vibrancy fallback and native shadow return when the panel arrives.
 
 **Match vault** uses the same measured Obsidian palette as Onyx and CXTasks, including the vault’s interface font. It also reads Onyx’s measured heading and folder colours: titles and labels stay neutral. Folder icons, Markdown headings, links, and folder dots wear the vault colours exactly as Obsidian renders them, in light and dark mode alike; dark mode also fills note colour swatches, and note cards get gentle tints. Saved copies preserve those colours offline. Missing older snapshots get colourful defaults; community-theme CSS is never injected. Run Onyx and Obsidian with the Onyx plugin enabled and Onyx’s **Match vault appearance** setting on. Margin reads Onyx’s local `/api/vault-look` endpoint (default `http://127.0.0.1:8899`); **Onyx connection** lets you change the local address. It refreshes on focus and once a minute while matching the vault or viewing Themes. The vault controls its own light/dark mode. Only validated palette values are applied; community-theme CSS is not loaded into Margin.
 
@@ -84,7 +84,7 @@ Install `integrations/alfred/Margin Quick Capture.alfredworkflow` in Alfred 5. T
 - **`n`**: save the current text clipboard to Inbox.
 - **Save to Margin** in Universal Text Actions: save selected text or a URL to Inbox.
 
-Captures preserve multiline text and Markdown, show a brief confirmation, and work while Margin is closed. They use the packaged app’s bundled runtime and the same local notebook and locking as the app and MCP server. No separate Node installation is needed. An optional **Margin app path** workflow setting locates a copy outside Applications or the project’s release folder. During demo mode, captures go to the temporary demo notebook and the confirmation identifies it. Build the distributable workflow with `npm run alfred`.
+Captures preserve multiline text and Markdown, show a brief confirmation, and work while Margin is closed. They run the app’s bundled `margin-mcp capture` and use the same local notebook and locking as the app and MCP server. An optional **Margin app path** workflow setting locates a copy outside Applications or the project’s build folder. During demo mode, captures go to the temporary demo notebook and the confirmation identifies it. Build the distributable workflow with `npm run alfred`.
 
 ## Connect Codex or Claude
 
@@ -94,7 +94,7 @@ Open **Preferences → Assistants** under Integrations. The connection screen ge
 - **Claude Code:** Copy and run the generated `claude mcp add` command, then restart Claude Code.
 - **Claude Desktop:** Merge the generated `margin` entry into the `mcpServers` object in `~/Library/Application Support/Claude/claude_desktop_config.json`, then restart Claude Desktop. Preserve other server entries.
 
-The packaged app uses its bundled Electron executable as the Node runtime with `ELECTRON_RUN_AS_NODE=1`, so connecting the installed app does not require a separate Node installation. Connect **after moving the app to its permanent location**; moving it later requires updating the generated paths. The server runs independently of the panel, so assistants can write notes while Margin is closed.
+The MCP server is the app’s bundled `Contents/MacOS/margin-mcp`, a small native binary, so connecting the installed app needs nothing else installed. Registrations made with Margin 0.1.x (the app binary with `ELECTRON_RUN_AS_NODE=1` and `server/index.mjs`) keep working: the app hands those calls to `margin-mcp`. New registrations use the shorter command from **Preferences → Assistants**. Connect **after moving the app to its permanent location**; moving it later requires updating the generated paths. The server runs independently of the panel, so assistants can write notes while Margin is closed.
 
 Try:
 
@@ -125,7 +125,7 @@ Connection references: [official Codex MCP documentation](https://developers.ope
 
 Resources expose `margin://folders` and `margin://notes/{id}`. Communication uses standard **stdio MCP**; no public listener, login, cloud account, or API key is needed. The MCP client's own approval settings govern assistant access. A connected assistant can read this notebook and write to it.
 
-**Shared HTTP mode (opt-in).** Start the server with `--http 18705` (or set `MARGIN_MCP_HTTP_PORT=18705`) to serve streamable-HTTP MCP at `http://127.0.0.1:18705/mcp` instead of stdio, so one long-lived process can serve every assistant session. It listens on 127.0.0.1 only and rejects any `Host` or `Origin` that is not `127.0.0.1` or `localhost` on that port. Each session gets its own MCP server instance; all of them share the notebook, and writes queue in the process before taking the same cross-process file lock the app uses. Sessions end on `DELETE` or after 24 hours idle. Connect with, for example, `claude mcp add --transport http --scope user margin http://127.0.0.1:18705/mcp`. Without the flag the server uses stdio exactly as before.
+**Shared HTTP mode (opt-in).** Start `margin-mcp` with `--http 18705` (or set `MARGIN_MCP_HTTP_PORT=18705`) to serve streamable-HTTP MCP at `http://127.0.0.1:18705/mcp` instead of stdio, so one long-lived process can serve every assistant session. It listens on 127.0.0.1 only and rejects any `Host` or `Origin` that is not `127.0.0.1` or `localhost` on that port. Each session gets its own MCP server instance; all of them share the notebook, and writes queue in the process before taking the same cross-process file lock the app uses. Sessions end on `DELETE` or after 24 hours idle. Connect with, for example, `claude mcp add --transport http --scope user margin http://127.0.0.1:18705/mcp`. Without the flag the server uses stdio exactly as before.
 
 ## Data and backups
 
@@ -151,33 +151,36 @@ This version provides local storage. iCloud sync, mobile apps, and a system-wide
 
 ## Develop and verify
 
-Requires Node.js 22+ and macOS (the packaged build targets this Mac's Apple Silicon architecture).
+Margin is a Tauri 2 app: Rust in `src-tauri/`, and the React + Tiptap renderer in `renderer/`. It requires macOS, Node.js 22+ and a Rust toolchain (`rustup`); the packaged build targets Apple Silicon.
 
 ```sh
 npm install
-npm run dev
-npm test
-npm run build
-npm run package
+npm run dev          # tauri dev: the renderer from Vite, the app from src-tauri
+npm test             # the Node tests, including the MCP suite against both servers
+npm run test:rust    # cargo test in src-tauri
+npm run package      # tauri build --bundles app
+npm run smoke        # drive the built app end to end
 ```
 
-The application icon uses the approved cream-and-sage paper design. `assets/icon.png` is the transparent 1024-pixel master; `assets/icon.icns` is used by macOS packaging and the Alfred workflow. Run `npm run icon` to regenerate the macOS icon sizes from the master, then `npm run alfred` to refresh the workflow icon.
+| Path | What |
+| --- | --- |
+| `src-tauri/src/store.rs`, `model.rs`, `folders.rs` | The notebook: `notes.json`, its validation, locking, backups and every edit |
+| `src-tauri/src/features.rs` | Note history, duplicates, portable backups, Markdown import and export |
+| `src-tauri/src/mcp.rs`, `src/bin/margin-mcp.rs` | The MCP server (stdio or `--http PORT`) and `margin-mcp capture` for Alfred |
+| `src-tauri/src/lib.rs` | The panel and its slide, edge tabs, tray, menus, shortcut, links, and the `call(channel, args)` command the renderer uses |
+| `src-tauri/src/links.rs`, `vault.rs`, `native.rs`, `updater.rs` | Link parsing, opening and chips; Match vault; macOS blur, focus, icons and login items; updates |
+| `renderer/bridge.mjs` | `window.margin` over `@tauri-apps/api`, the same API the Electron preload exposed |
+| `shared/`, `server/` | The JavaScript store and MCP server the renderer’s helpers and the tests share; the Rust side is held to them by the tests |
 
-`npm start` runs the production renderer in the desktop shell. `npm run connections` prints development connection commands that use this repository's `.margin-data` notebook. `npm run mcp` starts the stdio server directly. Avoid writing diagnostic text to its stdout, which is reserved for MCP messages.
+**The file format is a contract.** The Rust store reads and writes the same `notes.json`, history, backups and attachments as Margin 0.1.x, and takes the same `notes.json.lock` directory lock (proper-lockfile’s protocol), so a Node process and a Rust one never write over each other. `tests/mcp.test.mjs` runs every MCP check against both the Node server and the built `margin-mcp`, and `tests/store.test.mjs` has Node and Rust processes writing at once. Build `margin-mcp` first (`cd src-tauri && cargo build --bin margin-mcp`) or those Rust runs are skipped.
 
-The tests exercise actual stdio MCP requests, multiprocess writes, task handling, revision conflicts, Trash, search, persistence, backups, and attachments. A desktop smoke test additionally runs the real renderer and bundled runtime:
+The application icon uses the approved cream-and-sage paper design. `assets/icon.png` is the transparent 1024-pixel master; `assets/icon.icns` is used by the Alfred workflow and `src-tauri/icons/` by the app. Run `npm run icon` to regenerate the macOS icon sizes from the master, then `npm run alfred` to refresh the workflow icon.
 
-```sh
-MARGIN_SMOKE_TEST=1 MARGIN_DATA_DIR=/private/tmp/margin-electron-smoke node_modules/.bin/electron .
-```
+`npm run mcp` starts the Node reference server; the shipped one is `src-tauri/target/*/margin-mcp`. Never write diagnostic text to either one’s stdout, which is reserved for MCP messages.
 
-Add `MARGIN_FOLDERS_SMOKE_TEST=1` to drive nested folders, remembered sub-tabs, and sections instead (`MARGIN_FEATURE_SMOKE_TEST=1` and `MARGIN_LINK_SMOKE_TEST=1` select the other suites). `MARGIN_IMAGE_SMOKE_TEST=1` checks native clipboard image paste, inline placement, undo/redo, and reopening.
+`npm run smoke` launches the built app against a throwaway notebook with `MARGIN_SMOKE_TEST=1` and `MARGIN_SMOKE_PORT`, which start a loopback-only hook that runs JavaScript in the panel and reports the native panel state. Release builds start it only when both are set. It checks the edge tab, the slide, typing and autosave, live MCP writes, pasted images through `margin://attachment`, links and chips, preferences, rapid toggles and quitting. `MARGIN_LINK_APPS` and `MARGIN_LINK_LOG` stand in for installed apps and record launches instead of opening them.
 
-Use a fresh directory for each smoke run. Screenshots are written to `artifacts/`. Development profiles, local notes, output bundles, and dependencies are ignored by Git.
-
-Add `MARGIN_STARTUP_SMOKE_TEST=1` to the desktop smoke command to check the startup toggle, persistence across renderer reloads, System Settings changes, macOS approval, and registration errors. This test uses a simulated login service and never registers the test app as a login item.
-
-To release, bump `version` in `package.json`, commit, and run `npm run release -- X.Y.Z` from a clean tree. It builds the disk image and zip, signs, notarizes and staples both, writes `latest-mac.yml`, verifies the result, and prints the `gh release create` commands; it publishes only with `--publish`. After a release, `npm run verify:update-feed` checks the live update feed the way an installed copy reads it. The script never installs anything: to install a release by hand, quit Margin Notes, delete `/Applications/Margin Notes.app`, and copy the new app in (unzip the release zip with `ditto -x -k`) rather than overwriting files inside the old bundle. On a Mac where a LaunchAgent runs the shared HTTP server from the installed app (label `com.cx.mcp.margin` on the Mac mini), restart it after installing so it loads the new code: `launchctl print gui/$(id -u)/com.cx.mcp.margin >/dev/null 2>&1 && launchctl kickstart -k gui/$(id -u)/com.cx.mcp.margin`.
+To release, bump the version in `package.json`, `package-lock.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, commit, and run `npm run release -- X.Y.Z` from a clean tree. It tests, builds, signs, notarizes and staples the app and disk image, packs the signed Tauri update (`Margin.Notes.app.tar.gz` + `latest.json`), and also writes `latest-mac.yml` and the zip, which is how Electron installs (0.1.x) move to the Tauri app. It verifies both feeds and prints the publish commands; it publishes only with `--publish`. **The updater key is `~/.tauri/margin.key`**: losing it strands every installed copy, and `release.sh` refuses to build if `plugins.updater.pubkey` no longer matches its `.pub`. After a release, `npm run verify:update-feed` checks the live feeds the way an installed copy reads them. The script never installs anything: to install a release by hand, quit Margin Notes, delete `/Applications/Margin Notes.app`, and copy the new app in (`ditto`) rather than overwriting files inside the old bundle. On a Mac where a LaunchAgent runs the shared HTTP server (label `com.cx.mcp.margin` on the Mac mini), point it at `/Applications/Margin Notes.app/Contents/MacOS/margin-mcp --http 18705` and restart it after installing: `launchctl kickstart -k gui/$(id -u)/com.cx.mcp.margin`.
 
 ## License
 

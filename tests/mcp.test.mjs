@@ -96,3 +96,19 @@ for (const server of servers) test(`${server.name}: HTTP mode serves separate se
   assert.equal(await status({ origin: 'http://evil.example' }), 403);
   assert.equal(await status({ 'mcp-session-id': '00000000-0000-4000-8000-000000000000' }), 404);
 });
+test('Margin 0.1.x registrations (Electron-as-Node calls) reach margin-mcp after the update', async t => {
+  const appBinary = ['release', 'debug'].map(p => fileURLToPath(new URL(`../src-tauri/target/${p}/margin`, import.meta.url))).find(existsSync);
+  if (!appBinary || !rustBinary) return t.skip('the app is not built');
+  const dir = await fs.mkdtemp(path.join(tmpdir(), 'margin-legacy-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const env = { ...process.env, MARGIN_DATA_DIR: dir, ELECTRON_RUN_AS_NODE: '1' };
+  // The binaries sit side by side in target/, as they do in Contents/MacOS.
+  const client = new Client({ name: 'legacy', version: '1.0.0' });
+  await client.connect(new StdioClientTransport({ command: appBinary, args: ['/Applications/Margin Notes.app/Contents/Resources/app/server/index.mjs'], env, stderr: 'pipe' }));
+  t.after(() => client.close());
+  assert.equal((await client.listTools()).tools.length, 17);
+  const { spawnSync } = await import('node:child_process');
+  const capture = spawnSync(appBinary, ['/Applications/Margin Notes.app/Contents/Resources/app/scripts/capture.mjs'], { env, input: 'Old Alfred workflow', encoding: 'utf8' });
+  assert.equal(capture.status, 0, capture.stderr);
+  assert.equal(JSON.parse(capture.stdout).title, 'Old Alfred workflow');
+});
