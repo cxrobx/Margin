@@ -150,9 +150,10 @@ try {
   assert.equal(s.visible, s.phase === 'open', 'the window agrees with the motion');
   step('rapid toggles settle');
 
-  await command('quit');
-  assert.equal(await Promise.race([exited, sleep(8000).then(() => 'timeout')]), 0, 'quits cleanly');
-  step('quit flushes and exits');
+  // A system quit (AppleScript, the Dock, logout) must not be refused.
+  const quit = (await import('node:child_process')).spawnSync('/usr/bin/osascript', ['-e', `tell application id "local.margin.notes" to quit`], { encoding: 'utf8', timeout: 15000 });
+  assert.equal(await Promise.race([exited, sleep(8000).then(() => 'timeout')]), 0, `a system quit exits cleanly (${quit.stderr || 'no error'})`);
+  step('a system quit saves and exits');
   console.log('\nSMOKE OK');
 } catch (error) {
   console.error(error);

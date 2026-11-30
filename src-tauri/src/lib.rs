@@ -1729,13 +1729,14 @@ pub fn run() {
     app.run(|app, event| match event {
         RunEvent::ExitRequested { api, code, .. } => {
             let quitting = margin(app).inner.lock().unwrap().quitting;
+            // Every quit, ours (⌘Q, the tray) or the system's (AppleScript, the
+            // Dock, logout and restart, which arrive with no code), first saves
+            // the open note, then exits. The panel never closes, so no request
+            // comes from a last window closing.
+            let _ = code;
             if !quitting {
                 api.prevent_exit();
-                // ⌘Q and the app menu's Quit arrive with a code; closing the
-                // last window does not, and Margin stays in the menu bar.
-                if code.is_some() {
-                    request_quit(app);
-                }
+                request_quit(app);
             }
         }
         RunEvent::Reopen { .. } => show(app, None),
