@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseAppLink, fileLink, taskLink, safeAppHref, editableLink } from '../shared/app-links.mjs';
 import { referenceNodes, rehypeAppLinks } from '../renderer/app-links.mjs';
-import { createLinkOpener } from '../app/document-links.mjs';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,36 +59,6 @@ test('reading links copied paths and task references without touching code or ne
   assert.equal(tree.children[1].children[0].type, 'text');
   assert.equal(tree.children[2].children[0].type, 'text');
 });
-test('native routing chooses Onyx, offers both apps, and explicitly opens Obsidian with an encoded path', async () => {
-  const launches = []; const web = [];
-  const opener = createLinkOpener({ getApps: async () => ({ onyx: '/Applications/Onyx.app', obsidian: '/Applications/Obsidian.app', cxtasks: '/Applications/CXTasks.app', cxboards: '/Applications/CXBoards.app' }), launch: async (...args) => launches.push(args), stat: async () => ({ isFile: () => true }), home: '/Users/me', openExternal: async url => web.push(url) });
-  assert.deepEqual((await opener.describe(file)).choices.map(choice => choice.id), ['onyx', 'obsidian']);
-  await opener.open(file);
-  await opener.open(fileLink(file), 'obsidian');
-  await opener.open('~/Notes/Plan.md');
-  await opener.open('T42');
-  await opener.open('obsidian://open?vault=Notes&file=Plan');
-  await opener.open('http://127.0.0.1:4870/b/b_7060324397');
-  await opener.open('https://example.com');
-  assert.deepEqual(launches, [['/Applications/Onyx.app', file], ['/Applications/Obsidian.app', 'obsidian://open?path=' + encodeURIComponent(file)], ['/Applications/Onyx.app', '/Users/me/Notes/Plan.md'], ['/Applications/CXTasks.app', 'cxtasks://task/T42'], ['/Applications/Obsidian.app', 'obsidian://open?vault=Notes&file=Plan'], ['/Applications/CXBoards.app', 'cxboards://b/b_7060324397']]);
-  assert.deepEqual(web, ['https://example.com']);
-  await assert.rejects(opener.open(file, 'Terminal'), /Invalid document app/);
-});
-test('native routing handles Obsidian fallback, missing apps, and stale file references', async () => {
-  const launches = [];
-  const options = { getApps: async () => ({ obsidian: '/Applications/Obsidian.app' }), launch: async (...args) => launches.push(args), stat: async () => ({ isFile: () => true }) };
-  const opener = createLinkOpener(options);
-  await opener.open(file); assert.equal(launches[0][0], '/Applications/Obsidian.app');
-  assert.equal((await opener.describe(file)).defaultApp, 'obsidian');
-  await assert.rejects(opener.open('T42'), /Install CXTasks/);
-  await assert.rejects(opener.open('cxboards://b/b_7060324397'), /Install CXBoards/);
-  await assert.rejects(opener.open(file, 'onyx'), /Onyx is not installed/);
-  await assert.rejects(createLinkOpener({ ...options, getApps: async () => ({}) }).open(file), /Install Onyx or Obsidian/);
-  await assert.rejects(createLinkOpener({ ...options, stat: async () => { throw new Error('ENOENT'); } }).open(file), /moved/);
-  await assert.rejects(createLinkOpener({ ...options, stat: async () => ({ isFile: () => false }) }).open(file), /document file/);
-  assert.equal(launches.length, 1);
-});
-
 test('task links default off, migrate without rewriting notes, and persist only after opt-in', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'margin-task-opt-in-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -126,13 +95,3 @@ test('automatic update checks default on, migrate, and persist when turned off',
   await assert.rejects(reopened.setSettings({ autoUpdateCheck: 'no' }));
 });
 
-test('txt note links open the note in txt, and nothing else passes as one', async () => {
-  const href = 'txt://note/727aeffc-1a2f-4c91-b479-65256a2c1d6b';
-  for (const value of [href, href + '/', href.toUpperCase().replace('TXT://NOTE/', 'txt://note/')]) assert.deepEqual(parseAppLink(value), { kind: 'txt', href, id: '727aeffc-1a2f-4c91-b479-65256a2c1d6b' }, value);
-  for (const value of ['txt://new', 'txt://note/', 'txt://note/../etc', 'txt://note/727aeffc', 'txt://note/727aeffc-1a2f-4c91-b479-65256a2c1d6b?x=1', 'txt://notes/727aeffc-1a2f-4c91-b479-65256a2c1d6b']) assert.throws(() => parseAppLink(value), value);
-  assert.deepEqual(referenceNodes(`See ${href}.`).filter(node => node.tagName === 'a').map(node => node.properties.href), [href]);
-  const launches = [];
-  await createLinkOpener({ getApps: async () => ({ txt: '/Applications/txt.app' }), launch: async (...args) => launches.push(args) }).open(href);
-  assert.deepEqual(launches, [['/Applications/txt.app', href]]);
-  await assert.rejects(createLinkOpener({ getApps: async () => ({}), launch: async () => {} }).open(href), /Install txt/);
-});

@@ -16,8 +16,8 @@ info = {'name': 'Margin Quick Capture', 'bundleid': 'local.margin.notes.capture'
         'connections': {keyword: connect(script), action: connect(script), script: connect(notification)},
         'uidata': {keyword: {'xpos': 60, 'ypos': 60}, action: {'xpos': 60, 'ypos': 200}, script: {'xpos': 330, 'ypos': 120}, notification: {'xpos': 600, 'ypos': 120}},
         'variables': {'margin_app': ''}, 'variablesdontexport': [],
-        'userconfigurationconfig': [{'type': 'textfield', 'config': {'variable': 'margin_app', 'label': 'Margin app path', 'description': 'Optional. Leave blank to find Margin in Applications or ~/Projects/Margin/release/mac-arm64.', 'default': '', 'required': False, 'trim': True}}],
-        'readme': 'Type n followed by text to save a note in Inbox. Type n alone to capture your clipboard. Select text and choose Save to Margin in Alfred Universal Actions. The workflow saves through Margin’s bundled runtime, including while Margin is closed. In demo mode captures go to the temporary demo notebook.'}
+        'userconfigurationconfig': [{'type': 'textfield', 'config': {'variable': 'margin_app', 'label': 'Margin app path', 'description': 'Optional. Leave blank to find Margin in Applications or its local build in ~/Projects/Margin.', 'default': '', 'required': False, 'trim': True}}],
+        'readme': 'Type n followed by text to save a note in Inbox. Type n alone to capture your clipboard. Select text and choose Save to Margin in Alfred Universal Actions. The workflow saves through the app’s bundled margin-mcp, including while Margin is closed. In demo mode captures go to the temporary demo notebook.'}
 with (output / 'info.plist').open('wb') as handle: plistlib.dump(info, handle)
 shutil.copyfile(root / 'integrations' / 'alfred' / 'capture.js', output / 'capture.js')
 # Export the app icon for Alfred without changing it.

@@ -8,14 +8,18 @@
 # A local release folder (release/distribution/<version>) works too, so a release
 # can be proven good before anything is uploaded.
 #
-# It fetches latest-mac.yml and downloads the zip that file names, then checks
+# Two feeds: latest.json is what the Tauri app (0.2 on) reads; latest-mac.yml
+# and its zip are what Electron installs (0.1.x) read, so they can move to the
+# Tauri app. It fetches latest-mac.yml and downloads the zip that file names, then checks
 #   - the zip's size and sha512 match the yml (a mismatch stops everything),
 #   - every other file the yml lists is present at the listed size,
 #   - the app inside is signed by TeamIdentifier $EXPECTED_TEAM_ID (default
 #     CCYV5HQZCM) with the hardened runtime, passes a deep strict verify, is
 #     notarized (spctl) and stapled (stapler validate),
 #   - the app's version equals the yml's version, and the zip name agrees,
-#   - the app carries the GitHub feed (app-update.yml: cxrobx/Margin).
+#   - the app bundles margin-mcp, signed by the same team,
+#   - latest.json names the same version, and its .app.tar.gz verifies against
+#     the updater pubkey in src-tauri/tauri.conf.json.
 # Any failed check exits 1.
 set -uo pipefail
 
@@ -108,12 +112,6 @@ for i in "${!OTHER_NAMES[@]}"; do
     [ "$got" = "${OTHER_SIZES[$i]}" ] && ok "$name is published at ${OTHER_SIZES[$i]} bytes" || bad "$name is published at ${got:-unreachable} bytes; the yml says ${OTHER_SIZES[$i]}"
   fi
 done
-if [ "$MODE" = dir ]; then
-  [ -f "$BASE$ZIP.blockmap" ] && ok "$ZIP.blockmap is present (differential updates)" || bad "$ZIP.blockmap is missing"
-else
-  curl -fsSIL --connect-timeout 15 -o /dev/null "$BASE$ZIP.blockmap" && ok "$ZIP.blockmap is published" || bad "$ZIP.blockmap is not published"
-fi
-
 # 4. The app inside.
 ditto -x -k "$TMP/$ZIP" "$TMP/unzipped" || die "the zip does not unpack"
 APPS=("$TMP"/unzipped/*.app)
@@ -132,7 +130,7 @@ DETAILS="$(codesign -dvv "$APP" 2>&1)"
 echo "$DETAILS" | grep -q '^Authority=Developer ID Application:' && ok "signed with a Developer ID Application certificate" || bad "not signed with a Developer ID Application certificate"
 echo "$DETAILS" | grep -q 'flags=0x[0-9a-f]*(.*runtime' && ok "hardened runtime is on" || bad "hardened runtime is off"
 echo "$DETAILS" | grep -q '^Timestamp=' && ok "secure timestamp present" || bad "no secure timestamp"
-for part in "Contents/Frameworks/Electron Framework.framework" "Contents/Frameworks/Squirrel.framework" "Contents/Resources/app/app/native/glass.node" "Contents/Frameworks/$(basename "$APP" .app) Helper.app" "Contents/Frameworks/$(basename "$APP" .app) Helper (Renderer).app"; do
+for part in "Contents/MacOS/margin-mcp"; do
   [ -e "$APP/$part" ] || { bad "$part is missing from the app"; continue; }
   [ "$(team_of "$APP/$part")" = "$TEAM_ID" ] && ok "$part is signed by $TEAM_ID" || bad "$part is not signed by $TEAM_ID"
 done
@@ -141,9 +139,14 @@ SPCTL="$(spctl -a -vv -t exec "$APP" 2>&1)"
 echo "$SPCTL" | grep -q 'accepted' && echo "$SPCTL" | grep -q 'source=Notarized Developer ID' && ok "spctl: accepted, source=Notarized Developer ID" || bad "spctl does not accept it as notarized: $(echo "$SPCTL" | tr '\n' ' ')"
 STAPLE="$(xcrun stapler validate "$APP" 2>&1)" && ok "stapler validate: a notarization ticket is stapled" || bad "no stapled ticket: $(echo "$STAPLE" | tail -1)"
 
-UPDATE_YML="$APP/Contents/Resources/app-update.yml"
-if [ -f "$UPDATE_YML" ] && grep -qx 'provider: github' "$UPDATE_YML" && grep -qx 'owner: cxrobx' "$UPDATE_YML" && grep -qx 'repo: Margin' "$UPDATE_YML"; then
-  ok "app-update.yml points at github.com/cxrobx/Margin"
-else bad "app-update.yml is missing or does not point at github.com/cxrobx/Margin"; fi
+# 5. The Tauri feed.
+fetch latest.json "$TMP/latest.json" || die "latest.json could not be fetched from $BASE"
+read -r JSON_VERSION JSON_URL < <(node -e 'const f=require(process.argv[1]); const p=f.platforms && f.platforms["darwin-aarch64"]; console.log(f.version, p ? p.url : "")' "$TMP/latest.json") || die "latest.json could not be parsed"
+[ "$JSON_VERSION" = "$VERSION" ] && ok "latest.json names $VERSION too" || bad "latest.json names $JSON_VERSION, latest-mac.yml $VERSION"
+TARBALL="$(basename "$JSON_URL")"
+[ "$TARBALL" = "Margin.Notes.app.tar.gz" ] && ok "latest.json downloads $TARBALL" || bad "latest.json names an unexpected download: $JSON_URL"
+node -e 'require("fs").writeFileSync(process.argv[2], require(process.argv[1]).platforms["darwin-aarch64"].signature)' "$TMP/latest.json" "$TMP/update.sig"
+if [ "$MODE" = dir ]; then cp "$BASE$TARBALL" "$TMP/$TARBALL" 2>/dev/null; else curl -fsSL --retry 2 -o "$TMP/$TARBALL" "$JSON_URL"; fi || die "$TARBALL could not be fetched"
+SIG="$(node "$ROOT/scripts/verify-updater-signature.mjs" "$TMP/update.sig" "$TMP/$TARBALL" "$ROOT/src-tauri/tauri.conf.json" 2>&1)" && ok "updater signature verifies against tauri.conf.json's pubkey" || bad "updater signature does not verify: $(echo "$SIG" | tail -1)"
 
 finish

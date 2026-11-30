@@ -4,6 +4,8 @@ function environment(name) {
   var value = $.NSProcessInfo.processInfo.environment.objectForKey(name);
   return value.isNil() ? '' : ObjC.unwrap(value);
 }
+// Saves through the app's bundled margin-mcp, so it works while Margin is closed
+// and takes the same notebook lock as the app and the MCP server.
 function run(argv) {
   var text = argv[0] || '';
   if (!text.trim()) {
@@ -14,13 +16,13 @@ function run(argv) {
   }
   if (!text.trim()) return 'Copy some text first, or type n followed by your note.';
   var home = ObjC.unwrap($.NSHomeDirectory());
-  var candidates = [environment('margin_app'), '/Applications/Margin Notes.app', home + '/Applications/Margin Notes.app', home + '/Projects/Margin/release/mac-arm64/Margin Notes.app'].filter(Boolean);
-  var appPath = candidates.find(function (candidate) { return $.NSFileManager.defaultManager.fileExistsAtPath(candidate + '/Contents/Resources/app/scripts/capture.mjs'); });
+  var candidates = [environment('margin_app'), '/Applications/Margin Notes.app', home + '/Applications/Margin Notes.app', home + '/Projects/Margin/src-tauri/target/release/bundle/macos/Margin Notes.app'].filter(Boolean);
+  var appPath = candidates.find(function (candidate) { return $.NSFileManager.defaultManager.isExecutableFileAtPath(candidate + '/Contents/MacOS/margin-mcp'); });
   if (!appPath) throw new Error('Margin Notes could not be found. Set the Margin app path in this workflow’s configuration.');
   var task = $.NSTask.alloc.init;
-  task.launchPath = appPath + '/Contents/MacOS/Margin Notes';
-  task.arguments = [appPath + '/Contents/Resources/app/scripts/capture.mjs'];
-  var env = { ELECTRON_RUN_AS_NODE: '1', PATH: '/usr/bin:/bin', HOME: home };
+  task.launchPath = appPath + '/Contents/MacOS/margin-mcp';
+  task.arguments = ['capture'];
+  var env = { PATH: '/usr/bin:/bin', HOME: home };
   var dataDir = environment('MARGIN_DATA_DIR');
   if (dataDir) env.MARGIN_DATA_DIR = dataDir;
   task.environment = env;

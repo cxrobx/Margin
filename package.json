@@ -4,28 +4,29 @@
   "private": true,
   "description": "A quiet screen-edge notebook with a local MCP server.",
   "type": "module",
-  "main": "app/main.mjs",
   "scripts": {
-    "dev": "npm run build:native && node scripts/dev.mjs",
-    "build": "npm run build:native && vite build",
-    "start": "npm run build && electron .",
+    "dev": "tauri dev",
+    "dev:web": "vite",
+    "build": "vite build",
+    "tauri": "tauri",
     "mcp": "node server/index.mjs",
     "test": "node --test tests/*.test.mjs",
-    "package": "npm run build && electron-builder --mac dir --publish never",
+    "test:rust": "cd src-tauri && cargo test",
+    "smoke": "node scripts/smoke.mjs",
+    "package": "tauri build --bundles app",
     "release": "bash scripts/release.sh",
     "verify:update-feed": "bash scripts/verify-update-feed.sh",
-    "connections": "node scripts/connections.mjs",
-    "build:native": "node scripts/build-native.mjs",
     "alfred": "python3 scripts/build-alfred.py",
     "icon": "swift scripts/icon.swift"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
-    "electron-updater": "^6.8.10",
+    "@tauri-apps/api": "^2.10.1",
     "proper-lockfile": "^4.1.2",
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.10.1",
     "@tiptap/extension-highlight": "^3.31.3",
     "@tiptap/extension-image": "^3.31.3",
     "@tiptap/extension-placeholder": "^3.31.3",
@@ -37,8 +38,7 @@
     "@tiptap/react": "^3.31.3",
     "@tiptap/starter-kit": "^3.31.3",
     "@vitejs/plugin-react": "^5.0.0",
-    "electron": "^44.5.0",
-    "electron-builder": "^26.0.12",
+    "js-yaml": "^4.3.2",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -48,82 +48,14 @@
     "remark-gfm": "^4.0.1",
     "vite": "^7.0.0"
   },
-  "build": {
-    "appId": "local.margin.notes",
-    "productName": "Margin Notes",
-    "asar": false,
-    "electronDist": "node_modules/electron/dist",
-    "directories": {
-      "output": "release"
-    },
-    "files": [
-      "app/**",
-      "shared/**",
-      "server/**",
-      "dist/**",
-      "assets/**",
-      "scripts/smoke.mjs",
-      "scripts/startup-smoke.mjs",
-      "scripts/rich-smoke.mjs",
-      "scripts/images-smoke.mjs",
-      "scripts/icons-smoke.mjs",
-      "package.json",
-      "scripts/capture.mjs",
-      "scripts/features-smoke.mjs",
-      "integrations/alfred/capture.js",
-      "scripts/links-smoke.mjs",
-      "scripts/folders-smoke.mjs",
-      "LICENSE"
-    ],
-    "mac": {
-      "extendInfo": {
-        "LSUIElement": true
-      },
-      "icon": "assets/icon.icns",
-      "category": "public.app-category.productivity",
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64"
-          ]
-        },
-        {
-          "target": "zip",
-          "arch": [
-            "arm64"
-          ]
-        }
-      ],
-      "artifactName": "Margin-${version}-macOS-${arch}.${ext}",
-      "hardenedRuntime": true,
-      "gatekeeperAssess": false,
-      "entitlements": "build/entitlements.mac.plist",
-      "entitlementsInherit": "build/entitlements.mac.plist"
-    },
-    "dmg": {
-      "artifactName": "Margin-${version}-macOS-${arch}.${ext}"
-    },
-    "publish": {
-      "provider": "github",
-      "owner": "cxrobx",
-      "repo": "Margin"
-    },
-    "protocols": [
-      {
-        "name": "Margin note links",
-        "schemes": [
-          "margin"
-        ]
-      }
-    ],
-    "copyright": "Copyright © 2026 CX Ventures LLC"
-  },
   "license": "BUSL-1.1",
   "author": "CX Ventures LLC",
   "homepage": "https://github.com/cxrobx/Margin",
   "repository": {
     "type": "git",
     "url": "https://github.com/cxrobx/Margin.git"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
   }
 }

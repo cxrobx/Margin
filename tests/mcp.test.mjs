@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { NoteStore } from '../shared/store.mjs';
-import { connectionInfo } from '../shared/connections.mjs';
 import { existsSync } from 'node:fs';
 
 // Every check runs against the shipped Rust server (src-tauri, `margin-mcp`)
@@ -67,13 +66,6 @@ for (const server of servers) test(`${server.name}: stdio MCP creates notes and 
   assert.match((await call('read_note', { id: note.id })).body, /We chose local storage/);
   await assert.rejects(() => store.get(demoInput.id), /not found/);
 
-});
-test('connection commands quote paths and Claude environment flags precede transport options', () => {
-  const info = connectionInfo('/some path/Node', "/a user's files/server.mjs", '/some data', true);
-  const parsed = JSON.parse(info.claudeDesktop);
-  assert.equal(parsed.mcpServers.margin.env.ELECTRON_RUN_AS_NODE, '1');
-  assert.match(info.claude, /--env .* --transport stdio --scope user margin --/);
-  assert.match(info.codex, /'\\''/);
 });
 for (const server of servers) test(`${server.name}: HTTP mode serves separate sessions from one process, rejects foreign hosts, and keeps concurrent writes`, async t => {
   const { spawn } = await import('node:child_process');

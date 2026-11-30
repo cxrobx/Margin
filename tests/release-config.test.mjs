@@ -10,68 +10,50 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const read = file => readFileSync(path.join(root, file), 'utf8');
 const pkg = JSON.parse(read('package.json'));
 const lock = JSON.parse(read('package-lock.json'));
-const mac = pkg.build.mac;
-const targets = [].concat(mac.target).map(t => typeof t === 'string' ? { target: t } : t);
 
-test('the build publishes to GitHub and targets dmg and zip for arm64', () => {
-  assert.deepEqual(pkg.build.publish, { provider: 'github', owner: 'cxrobx', repo: 'Margin' });
-  for (const name of ['dmg', 'zip']) {
-    const entry = targets.find(t => t.target === name);
-    assert.ok(entry, `${name} target is missing; Squirrel.Mac needs both`);
-    assert.deepEqual([].concat(entry.arch), ['arm64']);
-  }
-  assert.equal(targets.some(t => t.target === 'dir'), false, 'a dir-only build cannot auto-update');
-  assert.equal(pkg.build.appId, 'local.margin.notes', 'the bundle id must not change or updates and settings break');
-  assert.equal(pkg.build.asar, false);
+const conf = JSON.parse(read('src-tauri/tauri.conf.json'));
+const cargo = read('src-tauri/Cargo.toml');
+
+test('the bundle keeps the Electron identity, so settings, links and updates carry over', () => {
+  assert.equal(conf.identifier, 'local.margin.notes', 'the bundle id must not change or updates and settings break');
+  assert.equal(conf.productName, 'Margin Notes');
+  assert.equal(conf.mainBinaryName, 'Margin Notes');
+  assert.deepEqual(conf.plugins['deep-link'].desktop.schemes, ['margin']);
+  assert.deepEqual(conf.bundle.externalBin, ['binaries/margin-mcp'], 'the MCP server and Alfred capture ship inside the app');
+  assert.match(read('src-tauri/Info.plist'), /<key>LSUIElement<\/key>\s*<true\/>/, 'a menu-bar utility stays out of the Dock');
 });
 
-test('artifact names match the published pattern so latest-mac.yml names real files', () => {
-  assert.equal(mac.artifactName, 'Margin-${version}-macOS-${arch}.${ext}');
-  assert.equal(pkg.build.dmg.artifactName, 'Margin-${version}-macOS-${arch}.${ext}');
-  const name = ext => mac.artifactName.replace('${version}', pkg.version).replace('${arch}', 'arm64').replace('${ext}', ext);
-  assert.equal(name('zip'), `Margin-${pkg.version}-macOS-arm64.zip`);
-  assert.equal(name('dmg'), `Margin-${pkg.version}-macOS-arm64.dmg`);
-  assert.doesNotMatch(mac.artifactName, /\s/, 'spaces become dots on GitHub and break the feed');
-});
-
-test('signing uses the hardened runtime with committed, minimal entitlements', () => {
-  assert.equal(mac.hardenedRuntime, true);
-  for (const key of ['entitlements', 'entitlementsInherit']) {
-    assert.ok(mac[key], `${key} must be set explicitly`);
-    const file = path.join(root, mac[key]);
-    assert.ok(existsSync(file), `${mac[key]} must be committed`);
-    const plist = readFileSync(file, 'utf8');
-    const keys = [...plist.matchAll(/<key>([^<]+)<\/key>\s*<true\/>/g)].map(match => match[1]).sort();
-    assert.deepEqual(keys, ['com.apple.security.cs.allow-jit'], 'only what Electron needs at run time; widen it deliberately, not by default');
-    assert.doesNotMatch(plist, /<false\/>/);
-  }
-  assert.equal(mac.notarize, undefined, 'notarization is on by default and driven by APPLE_KEYCHAIN_PROFILE, never by a committed switch');
-});
-
-test('electron-updater ships inside the app and the version files agree', () => {
-  assert.ok(pkg.dependencies['electron-updater'], 'electron-updater must be a runtime dependency, or electron-builder leaves it out of the app');
-  assert.equal(pkg.devDependencies?.['electron-updater'], undefined);
-  assert.ok(pkg.build.files.includes('app/**'), 'app/updater.mjs ships with app/**');
-  assert.equal(lock.version, pkg.version);
-  assert.equal(lock.packages[''].version, pkg.version);
-  assert.ok(lock.packages['node_modules/electron-updater'], 'the lockfile must pin electron-updater');
-  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'a release version is a stable x.y.z');
-});
-
-test('the feed override cannot redirect a release build: nothing in the config or app sets it', () => {
-  assert.equal(pkg.build.publish.provider, 'github');
-  for (const file of ['app/main.mjs', 'app/updater.mjs']) {
-    const text = read(file);
-    assert.doesNotMatch(text, /setFeedURL\(\s*['"`]https?:/, `${file} must not hardcode a feed`);
-  }
+test('the updater reads the signed GitHub feed and nothing redirects a release build', () => {
+  assert.deepEqual(conf.plugins.updater.endpoints, ['https://github.com/cxrobx/Margin/releases/latest/download/latest.json']);
+  assert.match(conf.plugins.updater.pubkey, /^[A-Za-z0-9+/=]{100,}$/, 'a real minisign pubkey, not a placeholder');
+  assert.equal(conf.bundle.createUpdaterArtifacts, undefined, 'release.sh packs the update after stapling');
+  for (const file of ['src-tauri/src/updater.rs', 'src-tauri/src/lib.rs']) assert.doesNotMatch(read(file), /endpoints\(vec!\[\s*"https?:/, `${file} must not hardcode a feed`);
   assert.doesNotMatch(read('package.json'), /MARGIN_UPDATE_FEED/);
 });
 
+test('signing uses the hardened runtime with committed, minimal entitlements', () => {
+  const file = path.join(root, 'build/entitlements.mac.plist');
+  assert.equal(conf.bundle.macOS.entitlements, '../build/entitlements.mac.plist');
+  const plist = readFileSync(file, 'utf8');
+  const keys = [...plist.matchAll(/<key>([^<]+)<\/key>\s*<true\/>/g)].map(match => match[1]);
+  assert.deepEqual(keys, [], 'WKWebView needs no exceptions; widen it deliberately, not by default');
+});
+
+test('the version files agree and proc-macros are never stripped', () => {
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[''].version, pkg.version);
+  assert.equal(conf.version, pkg.version);
+  assert.match(cargo, new RegExp(`^version = "${pkg.version.replaceAll('.', '\\.')}"`, 'm'));
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, 'a release version is a stable x.y.z');
+  assert.match(cargo, /\[profile\.release\.build-override\]\s*strip = "none"/, 'macOS 27 refuses stripped proc-macros (txt 868581d)');
+  assert.equal(pkg.dependencies?.electron ?? pkg.devDependencies?.electron, undefined, 'Electron is gone');
+});
+
 test('release scripts are executable and ship as npm scripts', () => {
-  for (const file of ['scripts/release.sh', 'scripts/verify-update-feed.sh']) assert.ok(statSync(path.join(root, file)).mode & 0o100, `${file} must be executable`);
+  for (const file of ['scripts/release.sh', 'scripts/verify-update-feed.sh', 'scripts/build-mcp.sh']) assert.ok(statSync(path.join(root, file)).mode & 0o100, `${file} must be executable`);
   assert.equal(pkg.scripts.release, 'bash scripts/release.sh');
   assert.equal(pkg.scripts['verify:update-feed'], 'bash scripts/verify-update-feed.sh');
-  assert.match(pkg.scripts.package, /--publish never/);
+  assert.match(pkg.scripts.package, /tauri build --bundles app/);
 });
 
 // The release script must refuse before it builds anything, so these run for real.

@@ -112,9 +112,12 @@ test('note links accept exact note IDs; search highlights text without modifying
   assert.ok(matchesNote({ title: 'Title', body: 'Body', attachments: [{ name: 'Needle.txt' }] }, ' NEEDLE '));
 });
 test('Alfred capture saves multiline Unicode input, respects demo mode, and rejects empty input', async t => {
+  const { existsSync } = await import('node:fs');
+  const bin = process.env.MARGIN_MCP_BIN || ['release', 'debug'].map(p => path.resolve(`src-tauri/target/${p}/margin-mcp`)).find(existsSync);
+  if (!bin) return t.skip('margin-mcp is not built');
   const { dir, store } = await fixture(t);
   const capture = input => new Promise(resolve => {
-    const child = spawn(process.execPath, [path.resolve('scripts/capture.mjs')], { env: { ...process.env, MARGIN_DATA_DIR: dir } }); let output = '', error = '';
+    const child = spawn(bin, ['capture'], { env: { ...process.env, MARGIN_DATA_DIR: dir } }); let output = '', error = '';
     child.stdout.on('data', chunk => output += chunk); child.stderr.on('data', chunk => error += chunk);
     child.on('close', code => resolve({ code, output, error })); child.stdin.end(input);
   });

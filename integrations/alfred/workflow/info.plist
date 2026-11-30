@@ -144,7 +144,7 @@
 		</dict>
 	</array>
 	<key>readme</key>
-	<string>Type n followed by text to save a note in Inbox. Type n alone to capture your clipboard. Select text and choose Save to Margin in Alfred Universal Actions. The workflow saves through Margin’s bundled runtime, including while Margin is closed. In demo mode captures go to the temporary demo notebook.</string>
+	<string>Type n followed by text to save a note in Inbox. Type n alone to capture your clipboard. Select text and choose Save to Margin in Alfred Universal Actions. The workflow saves through the app’s bundled margin-mcp, including while Margin is closed. In demo mode captures go to the temporary demo notebook.</string>
 	<key>uidata</key>
 	<dict>
 		<key>213B9C71-EA9A-53AF-846B-098F29E1800C</key>
@@ -184,7 +184,7 @@
 				<key>default</key>
 				<string></string>
 				<key>description</key>
-				<string>Optional. Leave blank to find Margin in Applications or ~/Projects/Margin/release/mac-arm64.</string>
+				<string>Optional. Leave blank to find Margin in Applications or its local build in ~/Projects/Margin.</string>
 				<key>label</key>
 				<string>Margin app path</string>
 				<key>required</key>

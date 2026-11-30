@@ -1,9 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<dict>
-  <!-- V8 compiles JavaScript at run time; the hardened runtime blocks that without this. -->
-  <key>com.apple.security.cs.allow-jit</key>
-  <true/>
-</dict>
+<!-- The hardened runtime with no exceptions: WKWebView compiles JavaScript in
+     its own WebKit processes, so Margin needs none of Electron's allow-jit. -->
+<dict/>
 </plist>

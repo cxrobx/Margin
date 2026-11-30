@@ -592,4 +592,80 @@ mod tests {
         assert_eq!(document_title(Path::new("/a/x.md"), "# The **plan** #"), "The plan");
         assert_eq!(document_title(Path::new("/a/notes.pdf"), ""), "notes");
     }
+
+    #[test]
+    fn tasks_and_boards_are_read_only_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("cxtasks.db");
+        let c = rusqlite::Connection::open(&tasks).unwrap();
+        c.execute_batch("CREATE TABLE tasks (id TEXT PRIMARY KEY, short_id INTEGER, title TEXT, status TEXT, deleted_at TEXT, archived_at TEXT);
+            INSERT INTO tasks VALUES ('7d3c1a52-0000-4000-8000-000000000042', 42, '  Ship   the chips ', 'in_progress', NULL, NULL);
+            INSERT INTO tasks VALUES ('7d3c1a52-0000-4000-8000-000000000007', 7, 'Finished', 'done', NULL, NULL);
+            INSERT INTO tasks VALUES ('7d3c1a52-0000-4000-8000-000000000009', 9, 'Removed', 'inbox', '2026-10-01', NULL);
+            INSERT INTO tasks VALUES ('7d3c1a52-0000-4000-8000-000000000011', 11, 'Shelved', 'todo', NULL, '2026-10-01');").unwrap();
+        drop(c);
+        let before = std::fs::read(&tasks).unwrap();
+        assert_eq!(read_task("T42", &tasks).unwrap().unwrap(), json!({ "reference": "T42", "title": "Ship the chips", "status": "in_progress" }));
+        assert_eq!(read_task("7d3c1a52-0000-4000-8000-000000000007", &tasks).unwrap().unwrap()["reference"], "T7");
+        assert_eq!(read_task("T9", &tasks).unwrap().unwrap()["status"], "trashed");
+        assert_eq!(read_task("T11", &tasks).unwrap().unwrap()["status"], "archived");
+        assert!(read_task("T404", &tasks).unwrap().is_none());
+        assert!(read_task("T42", &dir.path().join("missing.db")).is_err());
+        assert_eq!(std::fs::read(&tasks).unwrap(), before, "a lookup never writes to CXTasks");
+
+        let boards = dir.path().join("cxboards.db");
+        let c = rusqlite::Connection::open(&boards).unwrap();
+        c.execute_batch(r#"CREATE TABLE boards (id TEXT PRIMARY KEY, title TEXT NOT NULL, is_folder INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE trash (id TEXT PRIMARY KEY, board_id TEXT, kind TEXT NOT NULL, title TEXT NOT NULL, payload TEXT NOT NULL);
+            INSERT INTO boards VALUES ('b_0000000001', '  Session   plan ', 0), ('b_0000000002', 'Kendrick', 1);
+            INSERT INTO trash VALUES ('t_1', NULL, 'board', 'Old', '{"boards":[{"id":"b_0000000003","title":"Old folder"},{"id":"b_0000000004","title":"Nested idea"}]}');
+            INSERT INTO trash VALUES ('t_2', 'b_0000000001', 'card', 'A card', '{"cards":[{"id":"b_0000000005"}]}');"#).unwrap();
+        drop(c);
+        assert_eq!(read_board("b_0000000001", &boards).unwrap().unwrap(), json!({ "title": "Session plan", "status": "board" }));
+        assert_eq!(read_board("b_0000000002", &boards).unwrap().unwrap()["status"], "folder");
+        assert_eq!(read_board("b_0000000004", &boards).unwrap().unwrap(), json!({ "title": "Nested idea", "status": "trashed" }));
+        assert!(read_board("b_0000000005", &boards).unwrap().is_none(), "only trashed boards count");
+        assert!(read_board("b_0000000001", &dir.path().join("missing.db")).is_err());
+    }
+
+    #[test]
+    fn txt_titles_come_from_txt_mcp_resolve() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("txt.app");
+        let bin = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("txt-mcp");
+        std::fs::write(&script, "#!/bin/sh\n[ \"$1\" = resolve ] || exit 9\n[ \"$2\" = known ] && echo '{\"id\":\"known\",\"title\":\"  Grocery   run \",\"path\":\"/x\"}' && exit 0\nexit 2\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(read_txt_note("known", &app).unwrap().unwrap(), json!({ "title": "Grocery run" }));
+        assert!(read_txt_note("gone", &app).unwrap().is_none());
+    }
+
+    #[test]
+    fn opening_routes_to_the_right_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("launches");
+        let doc = dir.path().join("Plan.md");
+        std::fs::write(&doc, "# Plan").unwrap();
+        std::env::set_var("MARGIN_LINK_LOG", &log);
+        std::env::set_var("MARGIN_LINK_APPS", "onyx=/A/Onyx.app,obsidian=/A/Obsidian.app,cxtasks=/A/CXTasks.app,cxboards=/A/CXBoards.app,txt=/A/txt.app");
+        let path = doc.to_string_lossy().to_string();
+        open(&path, None).unwrap();
+        open(&path, Some("obsidian")).unwrap();
+        open("T42", None).unwrap();
+        open("cxboards://b/b_7060324397", None).unwrap();
+        open("https://example.com", None).unwrap();
+        assert!(open("margin://note/12345678-1234-4234-9234-123456789012", None).is_err());
+        assert!(open(&path, Some("finder")).is_err());
+        assert!(open(&format!("{}/missing.md", dir.path().display()), None).unwrap_err().contains("moved"));
+        let lines: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(Into::into).collect();
+        assert_eq!(lines[0], format!("/A/Onyx.app\t{path}"));
+        assert_eq!(lines[1], format!("/A/Obsidian.app\tobsidian://open?path={}", encode_component(&path)));
+        assert_eq!(lines[2], "/A/CXTasks.app\tcxtasks://task/T42");
+        assert_eq!(lines[3], "/A/CXBoards.app\tcxboards://b/b_7060324397");
+        assert_eq!(lines[4], "external\thttps://example.com");
+        std::env::remove_var("MARGIN_LINK_LOG");
+        std::env::remove_var("MARGIN_LINK_APPS");
+    }
 }

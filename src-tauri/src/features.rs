@@ -546,6 +546,35 @@ pub fn import_markdown(store: &Store, files: &[MarkdownFile], folder_id: &str, d
     result
 }
 
+/// Markdown dropped onto the notebook. The webview has the files' text but
+/// not their paths, so `attachments/` links in them stay ordinary links.
+pub fn import_markdown_texts(store: &Store, files: &[(String, String)], folder_id: &str) -> R<Vec<Note>> {
+    if files.is_empty() || files.len() > 500 {
+        return Err("Import between 1 and 500 Markdown files.".into());
+    }
+    let mut parsed = vec![];
+    for (name, text) in files {
+        let lower = name.to_lowercase();
+        if ![".md", ".markdown", ".txt"].iter().any(|e| lower.ends_with(e)) {
+            return Err("Choose Markdown or text files.".into());
+        }
+        parsed.push(parse_markdown(text, name)?);
+    }
+    store.mutate(|_, state| {
+        Store::folder(state, folder_id)?;
+        let mut created = vec![];
+        for (title, body) in &parsed {
+            let input = crate::store::NoteInput::parse(&json!({ "title": title, "body": body, "folderId": folder_id, "source": "Markdown import" }))?;
+            let note = crate::store::new_note(&input);
+            state.notebook.notes.push(note.clone());
+            state.notebook.note_order.push(note.id.clone());
+            Store::event(state, "imported", note_label(&note.title, &note.body), "Markdown import");
+            created.push(note);
+        }
+        Ok(created)
+    })
+}
+
 fn encode_component(s: &str) -> String {
     // encodeURIComponent's unreserved set.
     const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'*').remove(b'\'').remove(b'(').remove(b')');
