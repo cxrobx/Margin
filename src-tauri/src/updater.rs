@@ -6,6 +6,7 @@
 //! `latest.json`; `MARGIN_UPDATE_FEED=http://127.0.0.1:<port>/` points a test
 //! run at a local feed.
 
+use crate::Locked;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -29,7 +30,7 @@ static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 static SCHEDULE: AtomicU64 = AtomicU64::new(0);
 
 fn with_state<T>(f: impl FnOnce(&mut UpdateState) -> T) -> T {
-    let mut guard = STATE.lock().unwrap();
+    let mut guard = STATE.locked();
     f(guard.get_or_insert_with(UpdateState::default))
 }
 

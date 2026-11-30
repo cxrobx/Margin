@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use store::Store;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -56,6 +56,10 @@ struct Motion {
     visible: bool,
     phase: Phase,
     id: u64,
+    /// The window is ordered in but transparent and click-through (`native::park`).
+    parked: bool,
+    /// This open activated Margin while preparing, before its slide.
+    activated: bool,
 }
 
 /// Desktop blur or vibrancy behind the panel (`app/window-material.mjs`).
@@ -133,6 +137,42 @@ pub fn log(app: &AppHandle, file: &str, line: &str) {
     eprintln!("[margin] {line}");
 }
 
+/// A lock that outlives a panic in another holder. Electron caught errors per
+/// request; here a panic while holding a lock would otherwise poison it, and
+/// every later `lock().unwrap()` would panic too: an app that answers nothing.
+pub(crate) trait Locked<T> {
+    fn locked(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Locked<T> for Mutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Say why Margin can't start, as Electron's "Margin could not start" did, then quit.
+fn fatal(title: &str, message: &str) -> ! {
+    eprintln!("{title}: {message}");
+    let _ = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(format!("display alert {} message {}", json!(title), json!(message))).status();
+    std::process::exit(1);
+}
+
+/// Panics go to ~/Library/Logs/local.margin.notes/margin.log, not only stderr.
+fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = PathBuf::from(home).join("Library/Logs/local.margin.notes");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("margin.log")) {
+                use std::io::Write;
+                let _ = writeln!(f, "{} panic: {info}", model::now());
+            }
+        }
+        previous(info);
+    }));
+}
+
 fn smoke() -> bool {
     std::env::var_os("MARGIN_SMOKE_TEST").is_some()
 }
@@ -194,7 +234,7 @@ fn position(app: &AppHandle, display: Option<(i32, i32)>) {
     let Some(m) = chosen else { return };
     let m_state = margin(app);
     let edge = {
-        let mut inner = m_state.inner.lock().unwrap();
+        let mut inner = m_state.inner.locked();
         inner.display = Some((m.frame.0 as i32, m.frame.1 as i32));
         inner.settings.edge.clone()
     };
@@ -209,11 +249,11 @@ fn position(app: &AppHandle, display: Option<(i32, i32)>) {
 
 fn show(app: &AppHandle, display: Option<(i32, i32)>) {
     let m = margin(app);
-    if !m.inner.lock().unwrap().panel_ready {
+    if !m.inner.locked().panel_ready {
         return;
     }
     let display = display.or_else(|| cursor_monitor(app).map(|c| (c.0.frame.0 as i32, c.0.frame.1 as i32)));
-    if !panel(app).and_then(|w| w.is_visible().ok()).unwrap_or(false) {
+    if margin(app).motion.locked().phase == Phase::Closed {
         position(app, display);
     }
     for (label, w) in app.webview_windows() {
@@ -229,12 +269,12 @@ fn hide(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         flush_editor(&handle).await;
     });
-    margin(app).inner.lock().unwrap().last_hide = Instant::now();
+    margin(app).inner.locked().last_hide = Instant::now();
     request_motion(app, false);
 }
 
 fn toggle(app: &AppHandle) {
-    let visible = margin(app).motion.lock().unwrap().visible;
+    let visible = margin(app).motion.locked().visible;
     if visible {
         hide(app)
     } else {
@@ -247,16 +287,16 @@ fn request_motion(app: &AppHandle, visible: bool) {
     let m = margin(app);
     // Window getters wait for the main thread, which takes these locks too:
     // read the window first, and never hold a lock across a window call.
-    let win_visible = win.is_visible().unwrap_or(false);
     enum Next {
         Refocus,
         Nothing,
         Move(u64),
     }
-    let next = {
-        let mut motion = m.motion.lock().unwrap();
-        if visible == motion.visible && motion.phase != Phase::Closed {
-            if visible && win_visible {
+    let (next, from_closed) = {
+        let mut motion = m.motion.locked();
+        let from_closed = motion.phase == Phase::Closed;
+        let next = if visible == motion.visible && motion.phase != Phase::Closed {
+            if visible && !motion.parked {
                 Next::Refocus
             } else {
                 Next::Nothing
@@ -265,10 +305,12 @@ fn request_motion(app: &AppHandle, visible: bool) {
             Next::Nothing
         } else {
             motion.visible = visible;
+            motion.activated = visible && from_closed;
             motion.phase = Phase::Preparing;
             motion.id += 1;
             Next::Move(motion.id)
-        }
+        };
+        (next, from_closed)
     };
     // The lock is released first: set_focus fires WindowEvent::Focused(true)
     // synchronously, and its handler takes the motion lock.
@@ -283,13 +325,25 @@ fn request_motion(app: &AppHandle, visible: bool) {
     };
     set_shadow(app, false);
     {
-        m.material.lock().unwrap().moving = true;
+        m.material.locked().moving = true;
     }
     render_material(app, false);
-    let edge = m.inner.lock().unwrap().settings.edge.clone();
+    let edge = m.inner.locked().settings.edge.clone();
     let duration = if native::reduce_motion() { 0 } else if visible { 280 } else { 220 };
-    let from_hidden = !win_visible;
-    let _ = app.emit_to(PANEL, "panel:motion-prepare", json!({ "id": id, "visible": visible, "edge": edge, "fromHidden": from_hidden, "duration": duration }));
+    let _ = app.emit_to(PANEL, "panel:motion-prepare", json!({ "id": id, "visible": visible, "edge": edge, "fromHidden": from_closed, "duration": duration }));
+    if visible && from_closed {
+        // Activating Margin and making the panel key are slow, on the main
+        // thread that also applies WebKit's frames. Do them now, while the page
+        // prepares and the window is still transparent, as Electron did before
+        // its slide, so they never land in the middle of one.
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            activate(&h);
+            if let Some(w) = panel(&h) {
+                let _ = w.set_focus();
+            }
+        });
+    }
     // A renderer reload or an interrupted animation must not strand the panel.
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -300,30 +354,55 @@ fn request_motion(app: &AppHandle, visible: bool) {
 
 fn motion_ready(app: &AppHandle, id: u64) {
     let m_state = margin(app);
-    let visible = {
-        let mut motion = m_state.motion.lock().unwrap();
+    let (visible, activated) = {
+        let mut motion = m_state.motion.locked();
         if id != motion.id || motion.phase != Phase::Preparing {
             return;
         }
         motion.phase = if motion.visible { Phase::Opening } else { Phase::Closing };
-        motion.visible
+        (motion.visible, motion.activated)
     };
+    // Start first: the page is already drawn with the panel off screen, so
+    // revealing the window shows nothing until the slide's first frame.
+    let _ = app.emit_to(PANEL, "panel:motion-start", id);
     if visible {
-        activate(app);
+        park(app, false);
         if let Some(w) = panel(app) {
-            let _ = w.show();
-            let _ = w.set_focus();
+            if !w.is_visible().unwrap_or(true) {
+                let _ = w.show();
+            }
+            // Reversing a close: Margin may have lost focus meanwhile.
+            if !activated {
+                activate(app);
+                let _ = w.set_focus();
+            }
         }
     }
-    margin(app).material.lock().unwrap().suspended = false;
-    render_material(app, false);
-    let _ = app.emit_to(PANEL, "panel:motion-start", id);
+    // Only the desktop blur stays on while the panel moves; any other
+    // material waits for the arrival, so there is nothing to redraw now.
+    let glass = margin(app).inner.locked().settings.theme_id == "cxtasks-glass";
+    margin(app).material.locked().suspended = false;
+    if glass && native::blur_available() {
+        render_material(app, false);
+    }
+}
+
+/// Order the panel in, transparent and click-through, or reveal it.
+fn park(app: &AppHandle, parked: bool) {
+    let Some(w) = panel(app) else { return };
+    margin(app).motion.locked().parked = parked;
+    if parked {
+        let _ = w.show();
+    }
+    let Ok(ptr) = w.ns_window() else { return };
+    let ptr = ptr as usize;
+    let _ = app.run_on_main_thread(move || native::park(ptr as *mut _, parked));
 }
 
 fn motion_finish(app: &AppHandle, id: u64) {
     let m_state = margin(app);
     let visible = {
-        let mut motion = m_state.motion.lock().unwrap();
+        let mut motion = m_state.motion.locked();
         if id != motion.id || motion.phase == Phase::Open || motion.phase == Phase::Closed {
             return;
         }
@@ -331,18 +410,19 @@ fn motion_finish(app: &AppHandle, id: u64) {
         motion.visible
     };
     let _ = app.emit_to(PANEL, "panel:motion-settle", json!({ "id": id, "visible": visible }));
-    if let Some(w) = panel(app) {
-        if visible {
-            let _ = w.show();
-        } else {
-            let _ = w.hide();
-            restore_focus(app);
+    if visible {
+        // Normally revealed at the start; this covers a renderer that never answered.
+        if margin(app).motion.locked().parked {
+            park(app, false);
         }
+        set_shadow(app, true);
+    } else {
+        park(app, true);
+        restore_focus(app);
     }
-    set_shadow(app, true);
     {
         let m = margin(app);
-        let mut material = m.material.lock().unwrap();
+        let mut material = m.material.locked();
         material.suspended = !visible;
         material.moving = false;
     }
@@ -373,12 +453,12 @@ fn render_material(app: &AppHandle, force: bool) {
     let Some(win) = panel(app) else { return };
     let m = margin(app);
     let (glass, transparency, reduced) = {
-        let inner = m.inner.lock().unwrap();
+        let inner = m.inner.locked();
         (inner.settings.theme_id == "cxtasks-glass", inner.settings.glass_transparency, inner.reduced_transparency)
     };
     let blur = native::blur_available();
     let (key, radius, suspended, moving) = {
-        let material = m.material.lock().unwrap();
+        let material = m.material.locked();
         let radius = if glass && !material.suspended { glass_radius(transparency, reduced) } else { 0 };
         let key = format!("{glass}/{radius}/{}/{reduced}/{}", material.suspended, if radius > 0 && blur { false } else { material.moving });
         if !force && material.key.as_deref() == Some(key.as_str()) {
@@ -403,7 +483,7 @@ fn render_material(app: &AppHandle, force: bool) {
             "none"
         };
         let m = margin(&handle);
-        let mut material = m.material.lock().unwrap();
+        let mut material = m.material.locked();
         // A window has no WindowServer number until first shown: retry then.
         material.key = if blur && !applied { None } else { Some(key) };
         material.backend = backend;
@@ -430,7 +510,7 @@ fn apply_settings(app: &AppHandle) {
     let Some(win) = panel(app) else { return };
     let m_state = margin(app);
     let (settings, vault) = {
-        let inner = m_state.inner.lock().unwrap();
+        let inner = m_state.inner.locked();
         (inner.settings.clone(), inner.vault_palette.clone())
     };
     let _ = win.set_theme(theme_for(&settings, &vault));
@@ -455,9 +535,9 @@ fn sync_edge_bars_now(app: &AppHandle) {
     let m = margin(app);
     // One sync at a time: two could each build the same window, or show a tab
     // after the panel opened. Only spawned threads take this lock.
-    let _turn = m.edge_turn.lock().unwrap();
+    let _turn = m.edge_turn.locked();
     let (quitting, show_tab, edge, ready) = {
-        let inner = m.inner.lock().unwrap();
+        let inner = m.inner.locked();
         (inner.quitting, inner.settings.show_edge_tab, inner.settings.edge.clone(), inner.panel_ready)
     };
     if quitting {
@@ -470,7 +550,7 @@ fn sync_edge_bars_now(app: &AppHandle) {
             let _ = w.destroy();
         }
     }
-    let panel_visible = margin(app).motion.lock().unwrap().phase != Phase::Closed;
+    let panel_visible = margin(app).motion.locked().phase != Phase::Closed;
     for (b, label) in list.iter().zip(wanted) {
         let (fx, _, fw, _) = b.frame;
         let (_, ay, _, ah) = b.work;
@@ -499,6 +579,8 @@ fn sync_edge_bars_now(app: &AppHandle) {
                     .focusable(false)
                     .accept_first_mouse(true)
                     .disable_drag_drop_handler()
+                    .on_navigation(app_page)
+                    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                     .build()
                 else {
                     continue;
@@ -512,14 +594,14 @@ fn sync_edge_bars_now(app: &AppHandle) {
         };
         let _ = win.set_position(LogicalPosition::new(x, y));
         let _ = app.emit_to(win.label(), "edge:side", &edge);
-        let closed_now = m.motion.lock().unwrap().phase == Phase::Closed;
+        let closed_now = m.motion.locked().phase == Phase::Closed;
         if show_tab && ready && !panel_visible && closed_now {
             let _ = win.show();
         } else {
             let _ = win.hide();
         }
     }
-    m.inner.lock().unwrap().monitors = list;
+    m.inner.locked().monitors = list;
 }
 
 // ---------- the notebook ----------
@@ -531,15 +613,15 @@ fn publish(app: &AppHandle, force: bool) {
     // One publish at a time, so a slow poll that read an older notebook can't
     // land after a newer one and roll the settings or the renderer back.
     // Never called on the main thread, which its window calls wait for.
-    let _turn = m.publish_turn.lock().unwrap();
+    let _turn = m.publish_turn.locked();
     let stamp = std::fs::metadata(&m.store.file).ok().and_then(|md| Some((md.modified().ok()?, md.len())));
-    if !force && stamp.is_some() && m.inner.lock().unwrap().stamp == stamp {
+    if !force && stamp.is_some() && m.inner.locked().stamp == stamp {
         return;
     }
     match m.store.read() {
         Ok(state) => {
             let (edge_changed, tab_changed, changed) = {
-                let mut inner = m.inner.lock().unwrap();
+                let mut inner = m.inner.locked();
                 inner.stamp = stamp;
                 inner.error_reported = false;
                 if inner.revision == Some(state.revision) {
@@ -565,7 +647,7 @@ fn publish(app: &AppHandle, force: bool) {
             }
         }
         Err(e) => {
-            let first = !std::mem::replace(&mut m.inner.lock().unwrap().error_reported, true);
+            let first = !std::mem::replace(&mut m.inner.locked().error_reported, true);
             if first {
                 app.dialog().message(e.message).title("Margin could not read your notes").kind(MessageDialogKind::Error).show(|_| {});
             }
@@ -575,28 +657,28 @@ fn publish(app: &AppHandle, force: bool) {
 
 fn refresh_vault_theme(app: &AppHandle) -> Value {
     let m = margin(app);
-    let _turn = m.vault_busy.lock().unwrap();
-    let address = m.inner.lock().unwrap().settings.vault_address.clone();
+    let _turn = m.vault_busy.locked();
+    let address = m.inner.locked().settings.vault_address.clone();
     let palette = vault::fetch_vault_theme(&address).ok().flatten();
     let stale = {
-        let inner = m.inner.lock().unwrap();
+        let inner = m.inner.locked();
         inner.quitting || inner.settings.vault_address != address
     };
     if stale {
-        return m.inner.lock().unwrap().vault_status.clone();
+        return m.inner.locked().vault_status.clone();
     }
     if let Some(p) = &palette {
         let _ = m.store.cache_vault_theme(p.clone(), &address);
     }
     let status = json!({ "connected": palette.is_some(), "checkedAt": model::now() });
-    m.inner.lock().unwrap().vault_status = status.clone();
+    m.inner.locked().vault_status = status.clone();
     publish(app, false);
     let _ = app.emit_to(PANEL, "vault:status", &status);
     status
 }
 
 fn refresh_vault_later(app: &AppHandle) {
-    if margin(app).inner.lock().unwrap().settings.theme_id != "vault" {
+    if margin(app).inner.locked().settings.theme_id != "vault" {
         return;
     }
     let handle = app.clone();
@@ -608,8 +690,8 @@ fn refresh_vault_later(app: &AppHandle) {
 fn open_note_link(app: &AppHandle, value: &str) {
     let m = margin(app);
     let result = links::note_id_from_link(value).and_then(|id| {
-        if !m.inner.lock().unwrap().panel_ready {
-            m.inner.lock().unwrap().pending_link = Some(value.to_string());
+        if !m.inner.locked().panel_ready {
+            m.inner.locked().pending_link = Some(value.to_string());
             return Ok(None);
         }
         let state = m.store.read().map_err(|e| e.message)?;
@@ -630,15 +712,15 @@ fn open_note_link(app: &AppHandle, value: &str) {
 /// when it can't be saved (a conflict) or the renderer doesn't answer in 3 s.
 pub async fn flush_editor(app: &AppHandle) -> bool {
     let m = margin(app);
-    if panel(app).is_none() || !m.inner.lock().unwrap().panel_ready {
+    if panel(app).is_none() || !m.inner.locked().panel_ready {
         return true;
     }
     let token = m.flush_id.fetch_add(1, Ordering::SeqCst) + 1;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    m.flushes.lock().unwrap().insert(token, tx);
+    m.flushes.locked().insert(token, tx);
     let _ = app.emit_to(PANEL, "margin:flush", token);
     let result = tokio::time::timeout(Duration::from_secs(3), rx).await;
-    m.flushes.lock().unwrap().remove(&token);
+    m.flushes.locked().remove(&token);
     matches!(result, Ok(Ok(true)))
 }
 
@@ -647,7 +729,7 @@ fn flush_blocking(app: &AppHandle) -> bool {
 }
 
 pub fn prepare_to_quit(app: &AppHandle) {
-    margin(app).inner.lock().unwrap().quitting = true;
+    margin(app).inner.locked().quitting = true;
     let _ = app.global_shortcut().unregister_all();
     for (label, w) in app.webview_windows() {
         if label.starts_with("edge-") {
@@ -659,7 +741,7 @@ pub fn prepare_to_quit(app: &AppHandle) {
 fn request_quit(app: &AppHandle) {
     let m = margin(app);
     {
-        let mut inner = m.inner.lock().unwrap();
+        let mut inner = m.inner.locked();
         if inner.quitting {
             drop(inner);
             app.exit(0);
@@ -753,7 +835,7 @@ fn open_path(path: &std::path::Path, reveal: bool) -> Result<(), String> {
     if reveal {
         c.arg("-R");
     }
-    let status = c.arg(path).status().map_err(|e| e.to_string())?;
+    let status = links::output_within(c.arg(path), Duration::from_secs(10)).map_err(|e| e.to_string())?.status;
     if status.success() {
         Ok(())
     } else {
@@ -805,7 +887,7 @@ fn preview_backup(app: &AppHandle, file: &std::path::Path) -> Result<Value, stor
         "folders": nb.folders.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
         "titles": nb.notes.iter().take(50).map(|n| model::note_label(&n.title, &n.body)).collect::<Vec<_>>(),
     });
-    let mut backups = m.backups.lock().unwrap();
+    let mut backups = m.backups.locked();
     backups.clear();
     backups.insert(token, (plan, revision));
     Ok(result)
@@ -816,7 +898,7 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
     let st = &m.store;
     let you = "You";
     let v = match channel {
-        "appearance:preferences" => json!({ "reducedTransparency": m.inner.lock().unwrap().reduced_transparency }),
+        "appearance:preferences" => json!({ "reducedTransparency": m.inner.locked().reduced_transparency }),
         "notes:snapshot" => return Ok((to(st.read()?), false)),
         "notebook:demo" => to(st.set_demo_mode(a.first().and_then(Value::as_bool).ok_or("Choose whether demo mode is enabled.")?)?),
         "notebook:reset" => st.reset_notebook(int(a, 0).map(|r| r as u64))?,
@@ -881,12 +963,12 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
                 return Err("Install CXTasks to enable task links.".into());
             }
             let (old_edge, old_tab, old_address) = {
-                let i = m.inner.lock().unwrap();
+                let i = m.inner.locked();
                 (i.settings.edge.clone(), i.settings.show_edge_tab, i.settings.vault_address.clone())
             };
             let settings = st.set_settings(&patch)?;
             {
-                let mut i = m.inner.lock().unwrap();
+                let mut i = m.inner.locked();
                 i.settings = settings.clone();
                 if old_address != settings.vault_address {
                     i.vault_palette = None;
@@ -924,7 +1006,7 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
             if a.first().and_then(Value::as_bool).unwrap_or(false) {
                 refresh_vault_theme(app)
             } else {
-                m.inner.lock().unwrap().vault_status.clone()
+                m.inner.locked().vault_status.clone()
             }
         }
         "themes:save" => to(st.save_vault_theme(&s(a, 0)?, opt_s(a, 1).as_deref())?),
@@ -957,7 +1039,7 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
                 let _ = app.run_on_main_thread(move || open_note_link(&handle, &href));
                 return Ok((Value::Null, true));
             }
-            if link.kind == "task" && !m.inner.lock().unwrap().settings.cxtasks_links {
+            if link.kind == "task" && !m.inner.locked().settings.cxtasks_links {
                 return Err("Enable CXTasks links in Preferences to open a task reference.".into());
             }
             links::open(&value, opt_s(a, 1).as_deref())?;
@@ -969,7 +1051,7 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
         }
         // Reading-only lookups; they change nothing, so skip re-reading the notebook.
         "app:link-preview" => {
-            let tasks = m.inner.lock().unwrap().settings.cxtasks_links;
+            let tasks = m.inner.locked().settings.cxtasks_links;
             return Ok((m.previews.preview(&s(a, 0)?, tasks)?, false));
         }
         "app:link-menu" => {
@@ -1037,11 +1119,11 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
         }
         "notebook:apply-import" => {
             let token = s(a, 0)?;
-            let entry = m.backups.lock().unwrap().remove(&token).ok_or("Preview the backup again before importing.")?;
+            let entry = m.backups.locked().remove(&token).ok_or("Preview the backup again before importing.")?;
             match features::apply_backup(st, &entry.0, &opt_s(a, 1).unwrap_or_default(), entry.1) {
                 Ok(v) => v,
                 Err(e) => {
-                    m.backups.lock().unwrap().insert(token, entry);
+                    m.backups.locked().insert(token, entry);
                     return Err(e);
                 }
             }
@@ -1065,8 +1147,20 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
             }
         }
         "markdown:drop" => {
-            let files: Vec<(String, String)> = a.first().and_then(Value::as_array).map(|l| l.iter().filter_map(|f| Some((f["name"].as_str()?.to_string(), f["text"].as_str()?.to_string()))).collect()).unwrap_or_default();
-            to(features::import_markdown_texts(st, &files, &opt_s(a, 1).unwrap_or_else(|| "inbox".into()))?)
+            let files: Vec<(String, String, u64)> = a.first().and_then(Value::as_array).map(|l| l.iter().filter_map(|f| Some((f["name"].as_str()?.to_string(), f["text"].as_str()?.to_string(), f["size"].as_u64().unwrap_or(0)))).collect()).unwrap_or_default();
+            let folder = opt_s(a, 1).unwrap_or_else(|| "inbox".into());
+            // As Electron did: import from the files themselves, which brings the
+            // images in their attachments/ folder along, when the drag says where they are.
+            match dropped_paths(&files) {
+                Some(paths) => to(features::import_markdown(st, &paths, &folder, false)?),
+                None => {
+                    if files.iter().any(|f| f.2 > 1_000_000 || f.1.len() > 1_000_000) {
+                        return Err("Choose regular text files smaller than 1 MB.".into());
+                    }
+                    let files: Vec<(String, String)> = files.into_iter().map(|(n, t, _)| (n, t)).collect();
+                    to(features::import_markdown_texts(st, &files, &folder)?)
+                }
+            }
         }
         "markdown:export" => {
             flush_blocking(app);
@@ -1092,10 +1186,36 @@ fn dispatch(app: &AppHandle, channel: &str, a: &[Value]) -> Result<(Value, bool)
     Ok((v, true))
 }
 
+/// Navigation the panel and edge tabs allow: their own pages only, as
+/// Electron's will-navigate guard did. Links open through `app:link`; a stray
+/// link or drop must never replace the notebook with a web page.
+fn app_page(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "about" => true,
+        "http" if cfg!(debug_assertions) => matches!(url.host_str(), Some("localhost" | "127.0.0.1")),
+        _ => false,
+    }
+}
+
+/// The dropped files' paths, when the drag pasteboard holds exactly the
+/// files the page received (same names and sizes, in order).
+fn dropped_paths(files: &[(String, String, u64)]) -> Option<Vec<features::MarkdownFile>> {
+    let paths = native::dragged_files();
+    let matches = |p: &PathBuf, (name, _, size): &(String, String, u64)| {
+        p.file_name().map(|n| n.to_string_lossy() == name.as_str()).unwrap_or(false) && std::fs::metadata(p).map(|m| m.len() == *size).unwrap_or(false)
+    };
+    let markdown: Vec<&PathBuf> = paths.iter().filter(|p| files.iter().any(|f| matches(p, f))).collect();
+    if files.is_empty() || markdown.len() != files.len() || !files.iter().zip(&markdown).all(|(f, p)| matches(p, f)) {
+        return None;
+    }
+    Some(markdown.into_iter().map(|file| features::MarkdownFile { file: file.clone(), folder_name: None }).collect())
+}
+
 fn show_link_menu(app: &AppHandle, value: &str, info: &Value) {
     let Some(win) = panel(app) else { return };
     let path = info["path"].as_str().unwrap_or("").to_string();
-    margin(app).inner.lock().unwrap().link_menu = Some((value.to_string(), path));
+    margin(app).inner.locked().link_menu = Some((value.to_string(), path));
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
         let menu = Menu::new(app)?;
         let choices = info["choices"].as_array().cloned().unwrap_or_default();
@@ -1177,7 +1297,7 @@ async fn attach_bytes(app: AppHandle, request: tauri::ipc::Request<'_>) -> Resul
 
 #[tauri::command]
 fn flushed(app: AppHandle, token: u64, ok: bool) {
-    if let Some(tx) = margin(&app).flushes.lock().unwrap().remove(&token) {
+    if let Some(tx) = margin(&app).flushes.locked().remove(&token) {
         let _ = tx.send(ok);
     }
 }
@@ -1206,7 +1326,7 @@ fn edge_open(app: AppHandle, window: WebviewWindow) {
 
 #[tauri::command]
 fn edge_side(app: AppHandle) -> String {
-    margin(&app).inner.lock().unwrap().settings.edge.clone()
+    margin(&app).inner.locked().settings.edge.clone()
 }
 
 /// The renderer has mounted and is listening: the panel can open now.
@@ -1214,7 +1334,7 @@ fn edge_side(app: AppHandle) -> String {
 fn renderer_ready(app: AppHandle) {
     let pending = {
         let m = margin(&app);
-        let mut inner = m.inner.lock().unwrap();
+        let mut inner = m.inner.locked();
         if inner.panel_ready {
             return;
         }
@@ -1224,6 +1344,8 @@ fn renderer_ready(app: AppHandle) {
     if smoke() {
         eprintln!("Smoke: renderer loaded");
     }
+    // Ordered in from the start, so WebKit draws the page before the first open.
+    park(&app, true);
     sync_edge_bars(&app);
     if std::env::args().any(|a| a == "--show-panel") {
         show(&app, None);
@@ -1244,7 +1366,9 @@ fn panel_status_value(app: &AppHandle) -> Value {
     let behaviour = win.as_ref().and_then(|w| w.ns_window().ok()).map(native::collection_behaviour).unwrap_or(0);
     let edges: Vec<Value> = app.webview_windows().into_iter().filter(|(l, _)| l.starts_with("edge-")).map(|(l, w)| json!({ "label": l, "visible": w.is_visible().unwrap_or(false) })).collect();
     let window = json!({
-        "visible": win.as_ref().and_then(|w| w.is_visible().ok()).unwrap_or(false),
+        "visible": win.as_ref().and_then(|w| w.is_visible().ok()).unwrap_or(false) && !margin(app).motion.locked().parked,
+        "ordered": win.as_ref().and_then(|w| w.is_visible().ok()).unwrap_or(false),
+        "occlusionVisible": win.as_ref().and_then(|w| w.ns_window().ok()).map(native::occlusion_visible),
         "resizable": win.as_ref().and_then(|w| w.is_resizable().ok()),
         "decorated": win.as_ref().and_then(|w| w.is_decorated().ok()),
         "alwaysOnTop": win.as_ref().and_then(|w| w.is_always_on_top().ok()),
@@ -1255,11 +1379,11 @@ fn panel_status_value(app: &AppHandle) -> Value {
     });
     let m = margin(app);
     let (phase, motion_visible) = {
-        let motion = m.motion.lock().unwrap();
+        let motion = m.motion.locked();
         (format!("{:?}", motion.phase).to_lowercase(), motion.visible)
     };
     let (backend, radius) = {
-        let material = m.material.lock().unwrap();
+        let material = m.material.locked();
         (material.backend, material.radius)
     };
     let mut v = window;
@@ -1360,7 +1484,7 @@ fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 fn zoom(app: &AppHandle, change: Option<f64>) {
     let z = {
         let m = margin(app);
-        let mut inner = m.inner.lock().unwrap();
+        let mut inner = m.inner.locked();
         inner.zoom = match change {
             None => 1.0,
             Some(d) => (inner.zoom + d).clamp(0.5, 3.0),
@@ -1405,7 +1529,7 @@ fn on_menu(app: &AppHandle, id: &str) {
         "zoom-in" => zoom(app, Some(0.1)),
         "zoom-out" => zoom(app, Some(-0.1)),
         id if id.starts_with("link-") => {
-            let Some((value, path)) = margin(app).inner.lock().unwrap().link_menu.clone() else { return };
+            let Some((value, path)) = margin(app).inner.locked().link_menu.clone() else { return };
             let result = match id {
                 "link-copy" => app.clipboard().write_text(path).map_err(|e| e.to_string()),
                 "link-reveal" => open_path(std::path::Path::new(&path), true),
@@ -1439,8 +1563,10 @@ fn attachment_response(app: &AppHandle, uri: &str) -> tauri::http::Response<Vec<
     }
 }
 
+/// Links macOS hands a running Margin. Like Electron's open-url, every
+/// margin:// link goes to the note opener, which reports one it can't open.
 fn handle_links_later(app: &AppHandle, urls: Vec<String>) {
-    let notes: Vec<String> = urls.into_iter().filter(|u| u.starts_with("margin://note/")).collect();
+    let notes: Vec<String> = urls.into_iter().filter(|u| u.starts_with("margin://")).collect();
     if notes.is_empty() {
         return;
     }
@@ -1459,7 +1585,7 @@ fn background_loops(app: AppHandle) {
     let h = app.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(700));
-        if margin(&h).inner.lock().unwrap().quitting {
+        if margin(&h).inner.locked().quitting {
             return;
         }
         publish(&h, false);
@@ -1472,13 +1598,16 @@ fn background_loops(app: AppHandle) {
             std::thread::sleep(Duration::from_millis(150));
             tick += 1;
             let m = margin(&h);
-            if m.inner.lock().unwrap().quitting {
+            if m.inner.locked().quitting {
                 return;
             }
+            // As Electron's workspace observer did: remember the last other app
+            // in front, since clicking the edge tab activates Margin itself first.
+            native::track_frontmost();
             hot_edge(&h);
             if tick % 7 == 0 {
                 let list = monitors(&h);
-                let changed = m.inner.lock().unwrap().monitors != list;
+                let changed = m.inner.locked().monitors != list;
                 if changed {
                     position(&h, None);
                     sync_edge_bars(&h);
@@ -1486,7 +1615,7 @@ fn background_loops(app: AppHandle) {
                 let reduced = native::reduce_transparency();
                 let dark = panel(&h).and_then(|w| w.theme().ok()).map(|t| t == Theme::Dark).unwrap_or(false);
                 let (appearance_changed, theme_changed) = {
-                    let mut inner = m.inner.lock().unwrap();
+                    let mut inner = m.inner.locked();
                     let a = std::mem::replace(&mut inner.reduced_transparency, reduced) != reduced;
                     let t = std::mem::replace(&mut inner.dark, dark) != dark;
                     (a, t)
@@ -1506,19 +1635,19 @@ fn background_loops(app: AppHandle) {
 fn hot_edge(app: &AppHandle) {
     let m = margin(app);
     let (hot, edge, since_hide) = {
-        let inner = m.inner.lock().unwrap();
+        let inner = m.inner.locked();
         (inner.settings.hot_edge && inner.panel_ready, inner.settings.edge.clone(), inner.last_hide.elapsed())
     };
-    let open = m.motion.lock().unwrap().phase != Phase::Closed;
+    let open = m.motion.locked().phase != Phase::Closed;
     if !hot || open || since_hide < Duration::from_millis(1500) {
-        m.inner.lock().unwrap().edge_entered = None;
+        m.inner.locked().edge_entered = None;
         return;
     }
     let Some((mon, (x, _))) = cursor_monitor(app) else { return };
     let (fx, _, fw, _) = mon.frame;
     let at_edge = if edge == "right" { x >= fx + fw - 2.0 } else { x <= fx + 1.0 };
     let fire = {
-        let mut inner = m.inner.lock().unwrap();
+        let mut inner = m.inner.locked();
         if !at_edge {
             inner.edge_entered = None;
             false
@@ -1555,15 +1684,15 @@ pub fn run() {
     if cfg!(debug_assertions) && std::env::var_os("MARGIN_DATA_DIR").is_none() {
         std::env::set_var("MARGIN_DATA_DIR", PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.margin-data"));
     }
+    log_panics();
     let store = match Store::open(store::default_data_dir()) {
         Ok(s) => Arc::new(s),
-        Err(e) => {
-            eprintln!("Margin could not open your notes: {e}");
-            let _ = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(format!("display alert \"Margin could not open your notes\" message {}", json!(e.message))).status();
-            std::process::exit(1);
-        }
+        Err(e) => fatal("Margin could not open your notes", &e.message),
     };
-    let state: State = store.read().expect("notebook");
+    let state: State = match store.read() {
+        Ok(state) => state,
+        Err(e) => fatal("Margin could not open your notes", &e.message),
+    };
     let margin_state = Margin {
         store,
         inner: Mutex::new(Inner {
@@ -1586,7 +1715,7 @@ pub fn run() {
             monitors: vec![],
             link_menu: None,
         }),
-        motion: Mutex::new(Motion { visible: false, phase: Phase::Closed, id: 0 }),
+        motion: Mutex::new(Motion { visible: false, phase: Phase::Closed, id: 0, parked: false, activated: false }),
         material: Mutex::new(Material { suspended: true, backend: "none", ..Default::default() }),
         previews: links::Previews::default(),
         flushes: Mutex::new(HashMap::new()),
@@ -1600,7 +1729,9 @@ pub fn run() {
     let (first_revision, automatic) = (state.revision, state.settings.auto_update_check);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
-            let links: Vec<String> = argv.into_iter().filter(|a| a.starts_with("margin://")).collect();
+            // As Electron's second-instance: a note link opens the note, and
+            // anything else (a plain relaunch, another margin:// link) shows the panel.
+            let links: Vec<String> = argv.into_iter().filter(|a| a.starts_with("margin://note/")).collect();
             if links.is_empty() {
                 let h = app.clone();
                 let _ = app.run_on_main_thread(move || show(&h, None));
@@ -1636,14 +1767,15 @@ pub fn run() {
             let app = window.app_handle();
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
-                    if !margin(app).inner.lock().unwrap().quitting {
+                    if !margin(app).inner.locked().quitting {
                         api.prevent_close();
                         hide(app);
                     }
                 }
                 tauri::WindowEvent::Focused(true) => {
                     // Clicking back into the open panel makes Margin active again.
-                    if margin(app).motion.lock().unwrap().visible {
+                    // An open activates before its slide, so not mid-slide too.
+                    if margin(app).motion.locked().phase == Phase::Open {
                         native::activate();
                     }
                     refresh_vault_later(app);
@@ -1670,14 +1802,19 @@ pub fn run() {
                 .visible(false)
                 .accept_first_mouse(true)
                 .disable_drag_drop_handler()
+                .on_navigation(app_page)
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
             if let Ok(ptr) = win.ns_window() {
                 native::float_everywhere(ptr);
                 native::round_corners(ptr);
             }
+            let _ = win.with_webview(|webview| {
+                native::draw_at_display_rate(webview.inner());
+            });
             {
                 let m = margin(&handle);
-                let mut inner = m.inner.lock().unwrap();
+                let mut inner = m.inner.locked();
                 inner.dark = win.theme().map(|t| t == Theme::Dark).unwrap_or(false);
                 inner.revision = Some(first_revision);
             }
@@ -1711,7 +1848,7 @@ pub fn run() {
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 let first = urls.iter().map(|u| u.to_string()).find(|u| u.starts_with("margin://note/"));
                 if let Some(link) = first {
-                    margin(&handle).inner.lock().unwrap().pending_link = Some(link);
+                    margin(&handle).inner.locked().pending_link = Some(link);
                 }
             }
 
@@ -1725,11 +1862,11 @@ pub fn run() {
             Ok(())
         })
         .build(context())
-        .expect("error while building Margin Notes");
+        .unwrap_or_else(|e| fatal("Margin could not start", &e.to_string()));
 
     app.run(|app, event| match event {
         RunEvent::ExitRequested { api, code, .. } => {
-            let quitting = margin(app).inner.lock().unwrap().quitting;
+            let quitting = margin(app).inner.locked().quitting;
             // Every quit, ours (⌘Q, the tray) or the system's (AppleScript, the
             // Dock, logout and restart, which arrive with no code), first saves
             // the open note, then exits. The panel never closes, so no request
@@ -1760,6 +1897,17 @@ mod tests {
         let (m, (x, _)) = pick_monitor(&list, (cursor_x / 2.0, cursor_y / 2.0)).unwrap();
         assert_eq!(m.scale, 1.0, "the external display, not the fallback");
         assert_eq!(x, 2000.0);
+    }
+
+    #[test]
+    fn only_the_apps_own_pages_can_load() {
+        let ok = |u: &str| app_page(&tauri::Url::parse(u).unwrap());
+        assert!(ok("tauri://localhost/index.html"));
+        assert!(ok("about:blank"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("file:///Users/me/notes.md"));
+        assert!(!ok("tauri://elsewhere/"));
+        assert!(!ok("margin://attachment/x"));
     }
 
     #[test]

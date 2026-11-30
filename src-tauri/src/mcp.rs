@@ -14,6 +14,7 @@ use rmcp::service::{NotificationContext, Peer, RequestContext};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use crate::Locked;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -378,21 +379,21 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 impl MarginMcp {
     fn remember(&self, peer: Peer<RoleServer>) {
         let id = self.next_peer.fetch_add(1, Ordering::SeqCst);
-        self.peers.lock().unwrap().insert(id, peer);
+        self.peers.locked().insert(id, peer);
     }
 
     /// Tell every session the resource list changed. The lock is not held
     /// across the sends, so a session that connects meanwhile is kept; only
     /// peers whose send failed (closed sessions) are dropped.
     async fn notify_changed(&self) {
-        let peers: Vec<(u64, Peer<RoleServer>)> = self.peers.lock().unwrap().iter().map(|(id, p)| (*id, p.clone())).collect();
+        let peers: Vec<(u64, Peer<RoleServer>)> = self.peers.locked().iter().map(|(id, p)| (*id, p.clone())).collect();
         let mut gone = vec![];
         for (id, peer) in peers {
             if peer.is_transport_closed() || peer.notify_resource_list_changed().await.is_err() {
                 gone.push(id);
             }
         }
-        let mut map = self.peers.lock().unwrap();
+        let mut map = self.peers.locked();
         for id in gone {
             map.remove(&id);
         }

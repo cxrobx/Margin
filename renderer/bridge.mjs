@@ -55,7 +55,12 @@ window.margin = {
   applyImport: (token, mode) => call('notebook:apply-import', token, mode),
   importMarkdown: (folderId, directory = false) => call('markdown:import', folderId, directory),
   // The webview can read dropped files but not their paths.
-  dropMarkdown: async (files, folderId) => call('markdown:drop', await Promise.all(files.map(async file => ({ name: file.name, text: await file.text() }))), folderId),
+  // The webview has the dropped files but not their paths; Rust finds the
+  // paths on the drag pasteboard (for attachments/) and falls back to the text.
+  dropMarkdown: async (files, folderId) => {
+    if (files.some(file => file.size > 1_000_000)) return { ok: false, error: 'Choose regular text files smaller than 1 MB.' };
+    return call('markdown:drop', await Promise.all(files.map(async file => ({ name: file.name, size: file.size, text: await file.text() }))), folderId);
+  },
   exportMarkdown: options => call('markdown:export', options),
   update: (id, input) => call('notes:update', id, input),
   sectionAppearance: (id, input) => call('sections:appearance', id, input),

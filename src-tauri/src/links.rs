@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::Locked;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -203,6 +204,39 @@ fn app_name(id: &str) -> &'static str {
 
 static INSTALLED: Mutex<Option<(Instant, HashMap<String, PathBuf>)>> = Mutex::new(None);
 
+/// Run a helper with a deadline, as Electron's exec timeouts did (mdfind 3 s,
+/// `open` 10 s, txt-mcp 5 s): a hung Spotlight or txt must not hang a link.
+pub fn output_within(command: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut v = vec![];
+        let _ = stdout.read_to_end(&mut v);
+        v
+    });
+    let err = std::thread::spawn(move || {
+        let mut v = vec![];
+        let _ = stderr.read_to_end(&mut v);
+        v
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
 fn bundle_id(app: &Path) -> Option<String> {
     let plist = plist::Value::from_file(app.join("Contents/Info.plist")).ok()?;
     plist.as_dictionary()?.get("CFBundleIdentifier")?.as_string().map(Into::into)
@@ -210,7 +244,7 @@ fn bundle_id(app: &Path) -> Option<String> {
 
 /// Apps Margin links to, found by bundle identifier. Cached for 30 s.
 pub fn installed_apps(refresh: bool) -> HashMap<String, PathBuf> {
-    if let Some((at, apps)) = INSTALLED.lock().unwrap().as_ref() {
+    if let Some((at, apps)) = INSTALLED.locked().as_ref() {
         if !refresh && at.elapsed() < Duration::from_secs(30) {
             return apps.clone();
         }
@@ -226,7 +260,7 @@ pub fn installed_apps(refresh: bool) -> HashMap<String, PathBuf> {
                 let home = home.clone();
                 s.spawn(move || {
                     let mut candidates = vec![PathBuf::from(format!("/Applications/{name}.app")), home.join(format!("Applications/{name}.app"))];
-                    if let Ok(out) = Command::new("/usr/bin/mdfind").arg(format!("kMDItemCFBundleIdentifier == \"{bundle}\"")).output() {
+                    if let Ok(out) = output_within(Command::new("/usr/bin/mdfind").arg(format!("kMDItemCFBundleIdentifier == \"{bundle}\"")), Duration::from_secs(3)) {
                         candidates.extend(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(PathBuf::from));
                     }
                     let mut seen = std::collections::HashSet::new();
@@ -236,7 +270,7 @@ pub fn installed_apps(refresh: bool) -> HashMap<String, PathBuf> {
             .collect();
         jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     });
-    *INSTALLED.lock().unwrap() = Some((Instant::now(), found.clone()));
+    *INSTALLED.locked() = Some((Instant::now(), found.clone()));
     found
 }
 
@@ -259,7 +293,7 @@ pub fn launch(app: &Path, value: &str) -> Result<(), String> {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| e.to_string())?;
         return writeln!(f, "{}\t{value}", app.display()).map_err(|e| e.to_string());
     }
-    let out = Command::new("/usr/bin/open").arg("-a").arg(app).arg(value).output().map_err(|e| e.to_string())?;
+    let out = output_within(Command::new("/usr/bin/open").arg("-a").arg(app).arg(value), Duration::from_secs(10)).map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -273,7 +307,7 @@ pub fn open_external(href: &str) -> Result<(), String> {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| e.to_string())?;
         return writeln!(f, "external\t{href}").map_err(|e| e.to_string());
     }
-    Command::new("/usr/bin/open").arg(href).status().map_err(|e| e.to_string()).and_then(|s| if s.success() { Ok(()) } else { Err("Could not open this link.".into()) })
+    output_within(Command::new("/usr/bin/open").arg(href), Duration::from_secs(10)).map_err(|e| e.to_string()).and_then(|o| if o.status.success() { Ok(()) } else { Err("Could not open this link.".into()) })
 }
 
 pub fn describe(value: &str) -> Result<Value, String> {
@@ -455,7 +489,7 @@ pub fn read_board(id: &str, db: &Path) -> Result<Option<Value>, String> {
 /// txt keeps its own rules for ids and titles, so Margin asks txt: the bundled
 /// `txt-mcp resolve <id>` prints the note's title, or exits 2 for no such note.
 pub fn read_txt_note(id: &str, app: &Path) -> Result<Option<Value>, String> {
-    let out = Command::new(app.join("Contents/MacOS/txt-mcp")).arg("resolve").arg(id).output().map_err(|e| e.to_string())?;
+    let out = output_within(Command::new(app.join("Contents/MacOS/txt-mcp")).arg("resolve").arg(id), Duration::from_secs(5)).map_err(|e| e.to_string())?;
     if out.status.code() == Some(2) {
         return Ok(None);
     }
@@ -475,7 +509,7 @@ pub struct Previews {
 
 impl Previews {
     fn icon(&self, app: &Path) -> Value {
-        let mut icons = self.icons.lock().unwrap();
+        let mut icons = self.icons.locked();
         let icon = icons.entry(app.to_path_buf()).or_insert_with(|| crate::native::app_icon_data_url(app, 32)).clone();
         icon.map(Value::String).unwrap_or(Value::Null)
     }
@@ -492,7 +526,7 @@ impl Previews {
                 let meta = std::fs::metadata(&file).ok().filter(|m| m.is_file());
                 let Some(meta) = meta else { return Ok(json!({ "kind": "document", "app": "onyx", "icon": icon, "title": document_title(&file, ""), "missing": true })) };
                 let key = format!("{:?}:{}", meta.modified().ok(), meta.len());
-                let mut titles = self.titles.lock().unwrap();
+                let mut titles = self.titles.locked();
                 if titles.get(&file).is_none_or(|(k, _)| *k != key) {
                     let pdf = file.to_string_lossy().to_lowercase().ends_with(".pdf");
                     let title = document_title(&file, &if pdf { String::new() } else { read_head(&file) });
@@ -532,6 +566,16 @@ impl Previews {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helpers_are_stopped_at_their_deadline() {
+        let start = std::time::Instant::now();
+        let r = super::output_within(std::process::Command::new("/bin/sleep").arg("5"), std::time::Duration::from_millis(200));
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        let ok = super::output_within(std::process::Command::new("/bin/echo").arg("hi"), std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&ok.stdout), "hi\n");
+    }
+
     use super::*;
 
     const FILE: &str = "/Users/me/Notes/Design & café #2.md";

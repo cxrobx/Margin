@@ -98,6 +98,9 @@ try {
   const typed = (await store.list({ query: 'Typed in Tauri' })).notes[0];
   assert.match(typed.body, /Body from the smoke test/);
   assert.ok((await status()).edges.every(e => e.visible), 'edge tabs return when the panel hides');
+  // A closed panel stays ordered in, transparent and click-through: a hidden
+  // WKWebView stops drawing, and the next open would flicker and wait.
+  assert.equal((await status()).ordered, true, 'the closed panel is parked, not hidden');
   step('typing autosaves, and hiding flushes the editor');
 
   // An assistant writes over MCP while the panel is open; it appears live.
@@ -131,7 +134,29 @@ try {
   assert.equal(chip.value.title, 'Smoke design');
   const noteLink = await run(`return window.margin.openLink('margin://note/${typed.id}')`);
   assert.equal(noteLink.ok, true);
-  step('links route to their apps, and chips read document titles');
+  // A stray navigation must not replace the notebook with a web page.
+  await run(`location.href = 'https://example.com/'`);
+  await sleep(500);
+  assert.equal(await run(`return location.protocol + '//' + location.host`), 'tauri://localhost');
+  assert.equal(await run(`return window.open('https://example.com/') === null`), true);
+  step('links route to their apps, chips read document titles, and the page stays put');
+
+  // Dropped Markdown: the webview gives the page the file but not its path, so
+  // Rust reads the drag pasteboard to import images in its attachments/ folder.
+  const dropDir = path.join(dir, 'drop');
+  await fs.mkdir(path.join(dropDir, 'attachments'), { recursive: true });
+  await fs.writeFile(path.join(dropDir, 'attachments', 'dot.png'), Buffer.from(png, 'base64'));
+  const dropText = '# Dropped with an image\n\n![dot](attachments/dot.png)\n';
+  await fs.writeFile(path.join(dropDir, 'Dropped.md'), dropText);
+  const board = (await import('node:child_process')).spawnSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `ObjC.import('AppKit'); const pb = $.NSPasteboard.pasteboardWithName('Apple CFPasteboard drag'); pb.clearContents; pb.writeObjects($([$.NSURL.fileURLWithPath(${JSON.stringify(path.join(dropDir, 'Dropped.md'))})])); 'ok'`], { encoding: 'utf8' });
+  assert.equal(board.stdout.trim(), 'ok', board.stderr);
+  const dropped = await run(`return window.margin.dropMarkdown([new File([${JSON.stringify(dropText)}], 'Dropped.md')], 'inbox')`);
+  assert.equal(dropped.ok, true, dropped.error);
+  const droppedNote = (await store.list({ query: 'Dropped with an image' })).notes[0];
+  assert.equal(droppedNote?.attachments?.length, 1, 'the dropped note brings its image');
+  const tooBig = await run(`return window.margin.dropMarkdown([new File(['x'.repeat(1_000_001)], 'Big.md')], 'inbox')`);
+  assert.match(tooBig.error, /smaller than 1 MB/);
+  step('dropped Markdown imports with its attachments, and large files are refused');
 
   // Preferences: the left edge moves the panel and the tabs; connections name margin-mcp.
   const settings = await run(`return window.margin.settings({ edge: 'left' })`);

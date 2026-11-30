@@ -9,8 +9,8 @@
 mod mac {
     use objc2::encode::{Encode, Encoding};
     use objc2::rc::autoreleasepool;
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::{class, msg_send};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{class, msg_send, sel};
     use std::ffi::{c_void, CString};
     use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -164,6 +164,112 @@ mod mac {
         }
     }
 
+    /// A closed panel stays ordered in, fully transparent and click-through,
+    /// instead of hiding. WebKit stops drawing a hidden window, so the next
+    /// open would show a stale or blank frame (a flicker) and wait for a
+    /// repaint; Chromium drew hidden windows anyway, so Electron never did.
+    pub fn park(ns_window: *mut c_void, parked: bool) {
+        if ns_window.is_null() {
+            return;
+        }
+        unsafe {
+            let window = ns_window as *mut AnyObject;
+            let _: () = msg_send![window, setIgnoresMouseEvents: Bool::new(parked)];
+            let _: () = msg_send![window, setAlphaValue: if parked { parked_alpha() } else { 1.0f64 }];
+            if parked {
+                let _: () = msg_send![window, setHasShadow: Bool::NO];
+            }
+        }
+    }
+
+    /// File paths on the drag pasteboard: what was last dropped, since the
+    /// webview hands the page a dropped file's contents but never its path.
+    pub fn dragged_files() -> Vec<std::path::PathBuf> {
+        autoreleasepool(|_| unsafe {
+            let name: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"Apple CFPasteboard drag".as_ptr()];
+            let board: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithName: name];
+            if board.is_null() {
+                return vec![];
+            }
+            let url_class = class!(NSURL) as *const AnyClass as *mut AnyObject;
+            let classes: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: url_class];
+            let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"NSPasteboardURLReadingFileURLsOnlyKey".as_ptr()];
+            let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+            let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: yes, forKey: key];
+            let urls: *mut AnyObject = msg_send![board, readObjectsForClasses: classes, options: options];
+            if urls.is_null() {
+                return vec![];
+            }
+            let count: usize = msg_send![urls, count];
+            (0..count.min(500))
+                .filter_map(|i| {
+                    let url: *mut AnyObject = msg_send![urls, objectAtIndex: i];
+                    let path: *mut AnyObject = msg_send![url, path];
+                    if path.is_null() {
+                        return None;
+                    }
+                    let c: *const std::os::raw::c_char = msg_send![path, UTF8String];
+                    (!c.is_null()).then(|| std::path::PathBuf::from(std::ffi::CStr::from_ptr(c).to_string_lossy().into_owned()))
+                })
+                .collect()
+        })
+    }
+
+    /// Let the panel's page draw at the display's rate. WebKit holds pages to
+    /// about 60 fps by default ("Prefer Page Rendering Updates near 60fps");
+    /// Chromium, and so Electron, drew the slide at 120 on a ProMotion display.
+    /// Low Power Mode still halves it: that is the system's call.
+    pub fn draw_at_display_rate(wk_webview: *mut c_void) -> bool {
+        if wk_webview.is_null() {
+            return false;
+        }
+        autoreleasepool(|_| unsafe {
+            let class = class!(WKPreferences);
+            let has: Bool = msg_send![class, respondsToSelector: sel!(_features)];
+            if !has.as_bool() {
+                return false;
+            }
+            let config: *mut AnyObject = msg_send![wk_webview as *mut AnyObject, configuration];
+            let prefs: *mut AnyObject = msg_send![config, preferences];
+            let can_set: Bool = msg_send![prefs, respondsToSelector: sel!(_setEnabled:forFeature:)];
+            if prefs.is_null() || !can_set.as_bool() {
+                return false;
+            }
+            let features: *mut AnyObject = msg_send![class, _features];
+            let count: usize = if features.is_null() { 0 } else { msg_send![features, count] };
+            for i in 0..count {
+                let feature: *mut AnyObject = msg_send![features, objectAtIndex: i];
+                let key: *mut AnyObject = msg_send![feature, key];
+                if key.is_null() {
+                    continue;
+                }
+                let c: *const std::os::raw::c_char = msg_send![key, UTF8String];
+                if !c.is_null() && std::ffi::CStr::from_ptr(c).to_bytes() == b"PreferPageRenderingUpdatesNear60FPSEnabled" {
+                    let _: () = msg_send![prefs, _setEnabled: Bool::NO, forFeature: feature];
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    fn parked_alpha() -> f64 {
+        // MARGIN_PARK_ALPHA is for the smoke harness's experiments only.
+        std::env::var("MARGIN_SMOKE_TEST").ok().and_then(|_| std::env::var("MARGIN_PARK_ALPHA").ok()).and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    }
+
+    /// Whether WebKit would treat the window as on screen.
+    pub fn occlusion_visible(ns_window: *mut c_void) -> bool {
+        if ns_window.is_null() {
+            return false;
+        }
+        // NSWindowOcclusionStateVisible
+        unsafe {
+            let state: usize = msg_send![ns_window as *mut AnyObject, occlusionState];
+            state & (1 << 1) != 0
+        }
+    }
+
     pub fn set_shadow(ns_window: *mut c_void, shadow: bool) {
         if ns_window.is_null() {
             return;
@@ -196,6 +302,16 @@ mod mac {
                 msg_send![front, processIdentifier]
             }
         }
+    }
+
+    /// Note the frontmost app when it is another one: where focus returns.
+    pub fn track_frontmost() {
+        autoreleasepool(|_| {
+            let front = frontmost_pid();
+            if front > 0 && front != own_pid() {
+                PREVIOUS.store(front, Ordering::SeqCst);
+            }
+        })
     }
 
     /// Make Margin the active app, remembering the app that was active, so the
@@ -299,11 +415,22 @@ mod other {
     }
     pub fn float_everywhere(_: *mut c_void) {}
     pub fn round_corners(_: *mut c_void) {}
+    pub fn park(_: *mut c_void, _: bool) {}
+    pub fn draw_at_display_rate(_: *mut c_void) -> bool {
+        false
+    }
+    pub fn dragged_files() -> Vec<std::path::PathBuf> {
+        vec![]
+    }
+    pub fn occlusion_visible(_: *mut c_void) -> bool {
+        true
+    }
     pub fn set_shadow(_: *mut c_void, _: bool) {}
     pub fn collection_behaviour(_: *mut c_void) -> usize {
         0
     }
     pub fn activate() {}
+    pub fn track_frontmost() {}
     pub fn restore() -> bool {
         false
     }

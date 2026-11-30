@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use crate::Locked;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -29,7 +30,7 @@ pub fn start(app: AppHandle) {
 }
 
 pub fn result(id: u64, value: Value) {
-    if let Some(tx) = WAITING.lock().unwrap().get_or_insert_with(HashMap::new).remove(&id) {
+    if let Some(tx) = WAITING.locked().get_or_insert_with(HashMap::new).remove(&id) {
         let _ = tx.send(value);
     }
 }
@@ -38,7 +39,7 @@ fn eval(app: &AppHandle, label: &str, code: &str) -> Value {
     let Some(win) = app.get_webview_window(label) else { return json!({ "error": format!("no window {label}") }) };
     let id = NEXT.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = std::sync::mpsc::channel();
-    WAITING.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, tx);
+    WAITING.locked().get_or_insert_with(HashMap::new).insert(id, tx);
     let script = format!(
         "(async () => {{ const report = v => window.__TAURI_INTERNALS__.invoke('smoke_result', {{ id: {id}, value: v }}); try {{ const value = await (async () => {{ {code} }})(); report({{ value: value === undefined ? null : value }}); }} catch (e) {{ report({{ error: String(e && e.stack || e) }}); }} }})()"
     );
