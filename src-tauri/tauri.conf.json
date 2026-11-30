@@ -62,7 +62,8 @@
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "../build/entitlements.mac.plist",
-      "infoPlist": "Info.plist"
+      "infoPlist": "Info.plist",
+      "signingIdentity": "-"
     }
   }
 }
