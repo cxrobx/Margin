@@ -8,12 +8,20 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { NoteStore } from '../shared/store.mjs';
 import { connectionInfo } from '../shared/connections.mjs';
+import { existsSync } from 'node:fs';
 
-test('stdio MCP creates notes and inputs visible to the app storage, and protects concurrent edits', async t => {
+// Every check runs against the shipped Rust server (src-tauri, `margin-mcp`)
+// and the Node reference server, so the two can't drift apart.
+const nodeServer = { name: 'node', command: process.execPath, args: [fileURLToPath(new URL('../server/index.mjs', import.meta.url))] };
+const rustBinary = process.env.MARGIN_MCP_BIN || ['release', 'debug'].map(p => fileURLToPath(new URL(`../src-tauri/target/${p}/margin-mcp`, import.meta.url))).find(existsSync);
+const servers = [nodeServer, ...(rustBinary ? [{ name: 'rust', command: rustBinary, args: [] }] : [])];
+if (!rustBinary) console.warn('margin-mcp is not built; run `cargo build --bin margin-mcp` in src-tauri to test the Rust server too.');
+
+for (const server of servers) test(`${server.name}: stdio MCP creates notes and inputs visible to the app storage, and protects concurrent edits`, async t => {
   const dir = await fs.mkdtemp(path.join(tmpdir(), 'margin-mcp-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const client = new Client({ name: 'test-codex', version: '1.0.0' });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [fileURLToPath(new URL('../server/index.mjs', import.meta.url))], env: { ...process.env, MARGIN_DATA_DIR: dir }, stderr: 'pipe' });
+  const transport = new StdioClientTransport({ command: server.command, args: server.args, env: { ...process.env, MARGIN_DATA_DIR: dir }, stderr: 'pipe' });
   await client.connect(transport); t.after(() => client.close());
   const tools = await client.listTools(); assert.equal(tools.tools.length, 17);
   assert.ok(tools.tools.find(t => t.name === 'list_notes').annotations.readOnlyHint);
@@ -67,14 +75,14 @@ test('connection commands quote paths and Claude environment flags precede trans
   assert.match(info.claude, /--env .* --transport stdio --scope user margin --/);
   assert.match(info.codex, /'\\''/);
 });
-test('HTTP mode serves separate sessions from one process, rejects foreign hosts, and keeps concurrent writes', async t => {
+for (const server of servers) test(`${server.name}: HTTP mode serves separate sessions from one process, rejects foreign hosts, and keeps concurrent writes`, async t => {
   const { spawn } = await import('node:child_process');
   const http = await import('node:http');
   const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
   const dir = await fs.mkdtemp(path.join(tmpdir(), 'margin-mcp-http-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../server/index.mjs', import.meta.url)), '--http', String(port)], { env: { ...process.env, MARGIN_DATA_DIR: dir }, stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn(server.command, [...server.args, '--http', String(port)], { env: { ...process.env, MARGIN_DATA_DIR: dir }, stdio: ['ignore', 'ignore', 'pipe'] });
   t.after(() => child.kill());
   await new Promise((resolve, reject) => {
     let log = ''; child.stderr.on('data', d => { log += d; if (log.includes('listening on')) resolve(); });

@@ -155,3 +155,27 @@ test('screen-edge tab preference migrates old notebooks and persists independent
   assert.equal((await reopened.read()).settings.hotEdge, true);
   await assert.rejects(() => reopened.setSettings({showEdgeTab:'no'}));
 });
+test('Rust and Node writers share the notebook lock and file format', async t => {
+  const { existsSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const bin = process.env.MARGIN_MCP_BIN || ['release', 'debug'].map(p => fileURLToPath(new URL(`../src-tauri/target/${p}/margin-mcp`, import.meta.url))).find(existsSync);
+  if (!bin) return t.skip('margin-mcp is not built');
+  const { dir, store } = await fixture(t);
+  const note = await store.create({ title: 'Shared log' });
+  const moduleUrl = new URL('../shared/store.mjs', import.meta.url).href;
+  const run = (command, args, input) => new Promise((resolve, reject) => {
+    const child = spawn(command, args, { env: { ...process.env, MARGIN_DATA_DIR: dir }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = '', out = ''; child.stdout.on('data', d => out += d); child.stderr.on('data', d => err += d);
+    child.on('error', reject); child.on('exit', code => code === 0 ? resolve(out) : reject(new Error(err)));
+    child.stdin.end(input ?? '');
+  });
+  const node = Array.from({ length: 3 }, (_, w) => run(process.execPath, ['--input-type=module', '-e', `import {NoteStore} from ${JSON.stringify(moduleUrl)}; const s=await new NoteStore(${JSON.stringify(dir)}).init(); for(let i=0;i<6;i++)await s.append(${JSON.stringify(note.id)}, 'node-${w}-'+i, 'Codex');`]));
+  const rust = Array.from({ length: 12 }, (_, i) => run(bin, ['capture'], `Captured ${i}\nfrom Rust`));
+  const captured = (await Promise.all([...rust, ...node])).slice(0, 12).map(out => JSON.parse(out));
+  assert.ok(captured.every(c => c.url.startsWith('margin://note/') && c.demoMode === true));
+  const saved = await store.get(note.id);
+  assert.equal(new Set(saved.body.split('\n\n')).size, 18);
+  assert.equal((await store.list({ query: 'from Rust' })).total, 12);
+  // A notebook the Rust side wrote is still valid to the Node schema.
+  assert.equal((await new NoteStore(dir).init()).file, store.file);
+});

@@ -15,3 +15,6 @@ app/native/*.node
 *.p12
 *.pem
 *.mobileprovision
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/
