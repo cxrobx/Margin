@@ -530,7 +530,10 @@ impl Store {
         private_dir(&self.dir)?;
         private_dir(&self.dir.join("attachments"))?;
         private_dir(&self.dir.join("backups"))?;
-        self.with_lock(|| match self.read() {
+        // A notebook that has saved before has backups; only that one can be
+        // mid-sync. A first launch creates its notebook without waiting.
+        let waits = if fs::read_dir(self.dir.join("backups"))?.next().is_some() { 40 } else { 0 };
+        self.with_lock(|| match self.read_waiting(waits) {
             Ok(_) => Ok(()),
             Err(_) if !self.file.exists() => self.write(&fresh_state(), false),
             Err(e) => Err(e),
@@ -544,7 +547,24 @@ impl Store {
     }
 
     pub fn read(&self) -> R<State> {
-        let text = fs::read_to_string(&self.file)?;
+        self.read_waiting(40)
+    }
+
+    fn read_waiting(&self, waits: u32) -> R<State> {
+        // Syncthing, which keeps this folder in step across Macs, moves the
+        // old notes.json into its version archive a moment before renaming
+        // the new one in. Wait out that gap rather than report it, or start
+        // a fresh notebook in its place.
+        let mut tries = 0;
+        let text = loop {
+            match fs::read_to_string(&self.file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && tries < waits => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => break other?,
+            }
+        };
         parse_state(&text).map_err(|e| format!("Cannot read notes.json. Your data has not been replaced. Check backups in {}. {e}", self.dir.join("backups").display()).into())
     }
 
@@ -1220,6 +1240,21 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         store.set_demo_mode(true).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_notebook_briefly_moved_aside_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let aside = dir.path().join("aside.json");
+        fs::rename(&store.file, &aside).unwrap();
+        let (file, back) = (store.file.clone(), aside.clone());
+        let mover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            fs::rename(back, file).unwrap();
+        });
+        assert!(store.read().is_ok());
+        mover.join().unwrap();
     }
 
     #[test]
