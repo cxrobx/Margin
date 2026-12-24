@@ -359,7 +359,7 @@ pub fn run_tool(store: &Store, name: &str, a: &Args) -> Result<Value, String> {
 fn respond(value: Value) -> CallToolResult {
     let text = serde_json::to_string_pretty(&value).unwrap();
     let structured = if value.is_object() { value } else { json!({ "result": value }) };
-    let mut r = CallToolResult::success(vec![Content::text(text)]);
+    let mut r = CallToolResult::success(vec![ContentBlock::text(text)]);
     r.structured_content = Some(structured);
     r
 }
@@ -421,7 +421,7 @@ impl ServerHandler for MarginMcp {
 
     async fn call_tool(&self, request: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
         if !tools().iter().any(|t| t.name == request.name) {
-            return Ok(CallToolResult::error(vec![Content::text(format!("Tool {} not found", request.name))]));
+            return Ok(CallToolResult::error(vec![ContentBlock::text(format!("Tool {} not found", request.name))]));
         }
         let name = request.name.to_string();
         let args = request.arguments.unwrap_or_default();
@@ -435,7 +435,7 @@ impl ServerHandler for MarginMcp {
                 }
                 Ok(respond(value))
             }
-            Err(message) => Ok(CallToolResult::error(vec![Content::text(message)])),
+            Err(message) => Ok(CallToolResult::error(vec![ContentBlock::text(message)])),
         }
     }
 
